@@ -6,7 +6,7 @@ from sqlalchemy import text
 
 from src.database.team_config import seed_team_config
 
-MIGRATION = Path(__file__).resolve().parents[1] / "migrations/001_note_history.sql"
+MIGRATION = Path(__file__).resolve().parents[1] / "fixtures/001_note_history.sql"
 
 
 async def execute_migration(engine, migration=MIGRATION):

@@ -39,13 +39,13 @@ def test_chat_contract_is_unchanged():
 
 def test_openapi_contract():
     paths = app.openapi()["paths"]
-    assert "put" in paths["/api/teams/{team_id}/stage/order"]
-    assert "get" in paths["/api/teams/{team_id}/config"]
-    assert "patch" in paths["/api/teams/{team_id}/config"]
-    assert "post" in paths["/api/teams/{team_id}/tasks/{task_id}/comments"]
-    assert "get" in paths["/api/teams/{team_id}/tasks/{task_id}/latest-comments"]
-    assert "get" in paths["/api/teams/{team_id}/tasks/{task_id}/return-reasons"]
-    task_params = paths["/api/teams/{team_id}/tasks"]["get"]["parameters"]
+    assert "put" in paths["/api/v1/teams/{team_id}/stage/order"]
+    assert "get" in paths["/api/v1/teams/{team_id}/config"]
+    assert "patch" in paths["/api/v1/teams/{team_id}/config"]
+    assert "post" in paths["/api/v1/teams/{team_id}/tasks/{task_id}/comments"]
+    assert "get" in paths["/api/v1/teams/{team_id}/tasks/{task_id}/latest-comments"]
+    assert "get" in paths["/api/v1/teams/{team_id}/tasks/{task_id}/return-reasons"]
+    task_params = paths["/api/v1/teams/{team_id}/tasks"]["get"]["parameters"]
     assert "stage_order" not in {param["name"] for param in task_params}
     assert "slot" not in WorkflowNoteRead.model_fields
     task_properties = app.openapi()["components"]["schemas"]["TaskSchema"]["properties"]

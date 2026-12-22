@@ -12,11 +12,16 @@ __pycache__/
 venv/
 env/
 ENV/
+docs
+logs
+static
 
 # =====================
 # Environment variables
 # =====================
 src/.env
+/.env
+/.test.env
 .envrc
 
 # =====================

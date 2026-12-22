@@ -1,4 +1,4 @@
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from src.database.database import SessionDep
 from src.models.model_jwt import RefreshToken
@@ -41,7 +41,15 @@ class RefreshTokenRepo:
             select(User.is_active).where(User.id == user_id)
         ))
 
-    async def rotate(self, old: RefreshToken, new: RefreshToken) -> None:
-        await self.session.delete(old)
-        self.session.add(new)
+    async def lock_session(self, user_id: int, sid: int):
+        return await self.session.scalar(
+            select(RefreshToken.id)
+            .where(RefreshToken.user_id == user_id, RefreshToken.id == sid)
+            .with_for_update()
+        )
+
+    async def revoke_session(self, user_id: int, sid: int) -> None:
+        await self.session.execute(
+            delete(RefreshToken).where(RefreshToken.user_id == user_id, RefreshToken.id == sid)
+        )
         await self.session.commit()

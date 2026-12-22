@@ -1,7 +1,7 @@
 import os
-from typing import Dict
+from typing import Dict, Literal
 
-from pydantic import BaseModel, Field, PostgresDsn, ValidationError, field_validator
+from pydantic import BaseModel, Field, PostgresDsn, ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -33,7 +33,7 @@ class DatabaseConfig(BaseModel):
             SQLAlchemy constraint naming rules for consistent schema generation.
     """
 
-    url: PostgresDsn
+    url: PostgresDsn = Field(repr=False)
     echo: bool = False
     echo_pool: bool = False
     pool_size: int = 50
@@ -60,10 +60,10 @@ class JWTConfig(BaseModel):
         refresh_expire_days (int): Refresh token lifetime in days.
     """
 
-    secret_key: str
-    algorithm: str
-    access_expire_min: int
-    refresh_expire_days: int
+    secret_key: str = Field(min_length=32, repr=False)
+    algorithm: str = Field(min_length=1)
+    access_expire_min: int = Field(gt=0)
+    refresh_expire_days: int = Field(gt=0)
 
 
 class RedisConfig(BaseModel):
@@ -75,8 +75,10 @@ class RedisConfig(BaseModel):
         port (int | None): Redis port (optional if URL is used).
     """
 
-    url: str | None = None
-    port: int | None = None
+    url: str = Field(min_length=1)
+    port: int = Field(ge=1, le=65535)
+    timeout: float = Field(gt=0)
+    stage_ttl: int = Field(ge=1)
 
 
 class AppConfig(BaseModel):
@@ -92,25 +94,46 @@ class AppConfig(BaseModel):
 
         allowed_extensions (set[str]): Allowed file upload extensions.
     """
-    debug_mode_drop_base: bool
-    base_user_role_name: str
-    default_role_id: int
-    cookie_secure: bool = False
 
-    log_level: str = "INFO"
+    environment: Literal["production", "local", "test"]
+    cors_origins: list[str]
+    otlp_endpoint: str | None
+    attachment_bytes: int = Field(ge=1, le=10485760)
+    receipt_hours: int = Field(ge=1, le=8760)
+    login_per_minute: int = Field(ge=1)
+    refresh_per_minute: int = Field(ge=1)
+    failed_attempts: int = Field(ge=1)
+    lock_seconds: int = Field(ge=1)
+    base_user_role_name: str = Field(min_length=1)
+    default_role_id: int = Field(ge=2)
+    cookie_secure: bool
+    log_level: str = Field(min_length=1)
+    static_folder: str = Field(min_length=1)
+    allowed_extensions: set[str] = {"png", "jpg", "jpeg", "gif"}
 
-    @field_validator("log_level", mode="before")
+    @field_validator("otlp_endpoint")
     @classmethod
-    def normalize_log_level(cls, v):
-        return v.upper()
+    def empty_endpoint(cls, value: str | None) -> str | None:
+        return value or None
 
-    static_folder: str = "/usr/share/nginx/static"
+    @field_validator("log_level")
+    @classmethod
+    def normalize_log_level(cls, value: str) -> str:
+        return value.upper()
+
+    @model_validator(mode="after")
+    def check_security(self):
+        if self.base_user_role_name.strip().casefold() == "admin":
+            raise ValueError("The registration role cannot be admin")
+        if "*" in self.cors_origins:
+            raise ValueError("Explicit CORS origins required")
+        if self.environment == "production" and not self.cookie_secure:
+            raise ValueError("Secure cookies required in production")
+        return self
 
     @property
     def images_folder(self) -> str:
         return os.path.join(self.static_folder, "images")
-
-    allowed_extensions: set[str] = {"png", "jpg", "jpeg", "gif"}
 
 
 class Settings(BaseSettings):
@@ -118,7 +141,7 @@ class Settings(BaseSettings):
     Global application settings loaded from environment variables.
 
     Environment configuration:
-        - Reads from `.env` and `.test.env` files located in `src/`
+        - Reads from `.env` file located in `src/`
         - Uses prefix: APP_CONFIG__
         - Supports nested structures using `__` delimiter
         - Case-insensitive keys
@@ -129,18 +152,25 @@ class Settings(BaseSettings):
     """
 
     model_config = SettingsConfigDict(
-        env_file=("src/.env", "src/.test.env"),
-        case_sensitive=False,
-        env_nested_delimiter="__",
+        env_file="src/.env",
+        env_file_encoding="utf-8-sig",
         env_prefix="APP_CONFIG__",
+        env_nested_delimiter="__",
+        case_sensitive=False,
+        extra="ignore",  # The root .env also contains Docker Compose variables.
+        hide_input_in_errors=True,
     )
     db: DatabaseConfig
-    redis: RedisConfig = RedisConfig()
+    redis: RedisConfig
     jwt: JWTConfig
     app: AppConfig
 
 
 try:
     settings = Settings()
-except ValidationError:
-    raise RuntimeError("Invalid application configuration") from None
+except ValidationError as exc:
+    errors = []
+    for error in exc.errors(include_input=False, include_context=False):
+        key = "APP_CONFIG__" + "__".join(map(str, error["loc"])).upper()
+        errors.append(f"{key}: {error['msg']}")
+    raise RuntimeError("Invalid configuration:\n" + "\n".join(errors)) from None

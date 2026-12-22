@@ -26,7 +26,7 @@ class RefreshToken(Base):
             Cascades on delete (tokens are removed when user is deleted).
 
         token (str):
-            Unique refresh token string stored in hashed or raw form
+            SHA-256 digest of the opaque refresh token
             depending on security design.
 
         expires_at (datetime):
@@ -45,3 +45,11 @@ class RefreshToken(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(UTC)
     )
+
+
+class AuthWindow(Base):
+    __tablename__ = "auth_windows"
+
+    key: Mapped[str] = mapped_column(String(100), primary_key=True)
+    attempts: Mapped[int]
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)

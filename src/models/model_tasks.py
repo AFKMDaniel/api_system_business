@@ -123,12 +123,16 @@ class Task(Base):
     change_stage_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         onupdate=func.now(),
-        nullable=True,
+        nullable=False,
         default=None,
         index=True,
     )
 
     __table_args__ = (
+        Index(
+            "ix_tasks_board", "team_id", "stage_id", "change_stage_at", "id",
+            postgresql_where=text("deleted_at IS NULL"),
+        ),
         Index(
             "ix_tasks_team_change_stage_at_id",
             "team_id",
@@ -294,7 +298,7 @@ class TeamStageTransition(Base):
             "team_id",
             "from_stage_id",
             "to_stage_id",
-            name="uq_team_stage_transition",
+            name="uq_team_stage_transition", deferrable=True, initially="DEFERRED",
         ),
         CheckConstraint(
             "from_stage_id <> to_stage_id",
@@ -393,3 +397,24 @@ class TaskStageEvent(Base):
         ForeignKey("tasks.id", ondelete="CASCADE"), index=True
     )
     payload: Mapped[dict] = mapped_column(JSONB, nullable=False)
+
+
+class TaskCreation(Base):
+    __tablename__ = "task_creation_keys"
+
+    team_id: Mapped[int] = mapped_column(primary_key=True)
+    author_id: Mapped[int] = mapped_column(primary_key=True)
+    key: Mapped[str] = mapped_column(String(128), primary_key=True)
+    fingerprint: Mapped[str] = mapped_column(String(64))
+    task_id: Mapped[int] = mapped_column(ForeignKey("tasks.id", ondelete="CASCADE"))
+
+
+class TaskAttachment(Base):
+    __tablename__ = "task_attachments"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    task_id: Mapped[int] = mapped_column(ForeignKey("tasks.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[int]
+    name: Mapped[str] = mapped_column(String(160))
+    content: Mapped[bytes] = mapped_column(deferred=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

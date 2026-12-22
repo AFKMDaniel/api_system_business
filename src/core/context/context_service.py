@@ -32,7 +32,7 @@ class ContextService:
         Checks whether a user has one of the required roles in a specific team.
 
         Returns:
-            bool: True if user has matching role, otherwise False.
+            The matching role or None if the role is not permitted.
         """
 
         required_roles = set(roles)

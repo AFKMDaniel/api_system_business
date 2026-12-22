@@ -1,106 +1,118 @@
-version: "3.9"
+x-app-config: &app-config
+  APP_CONFIG__DB__URL: "${DOCKER_DB_URL:?required}"
+  APP_CONFIG__DB__ECHO: "${APP_CONFIG__DB__ECHO:?required}"
+  APP_CONFIG__DB__ECHO_POOL: "${APP_CONFIG__DB__ECHO_POOL:?required}"
+  APP_CONFIG__DB__POOL_SIZE: "${APP_CONFIG__DB__POOL_SIZE:?required}"
+  APP_CONFIG__DB__MAX_OVERFLOW: "${APP_CONFIG__DB__MAX_OVERFLOW:?required}"
+  APP_CONFIG__DB__NAMING_CONVENTION: "${APP_CONFIG__DB__NAMING_CONVENTION:?required}"
+  APP_CONFIG__REDIS__URL: "${DOCKER_REDIS_HOST:?required}"
+  APP_CONFIG__REDIS__PORT: "${APP_CONFIG__REDIS__PORT:?required}"
+  APP_CONFIG__REDIS__TIMEOUT: "${APP_CONFIG__REDIS__TIMEOUT:?required}"
+  APP_CONFIG__REDIS__STAGE_TTL: "${APP_CONFIG__REDIS__STAGE_TTL:?required}"
+  APP_CONFIG__JWT__SECRET_KEY: "${APP_CONFIG__JWT__SECRET_KEY:?required}"
+  APP_CONFIG__JWT__ALGORITHM: "${APP_CONFIG__JWT__ALGORITHM:?required}"
+  APP_CONFIG__JWT__ACCESS_EXPIRE_MIN: "${APP_CONFIG__JWT__ACCESS_EXPIRE_MIN:?required}"
+  APP_CONFIG__JWT__REFRESH_EXPIRE_DAYS: "${APP_CONFIG__JWT__REFRESH_EXPIRE_DAYS:?required}"
+  APP_CONFIG__APP__ENVIRONMENT: "${APP_CONFIG__APP__ENVIRONMENT:?required}"
+  APP_CONFIG__APP__COOKIE_SECURE: "${APP_CONFIG__APP__COOKIE_SECURE:?required}"
+  APP_CONFIG__APP__CORS_ORIGINS: "${APP_CONFIG__APP__CORS_ORIGINS:?required}"
+  APP_CONFIG__APP__OTLP_ENDPOINT: "${APP_CONFIG__APP__OTLP_ENDPOINT?required}"
+  APP_CONFIG__APP__ATTACHMENT_BYTES: "${APP_CONFIG__APP__ATTACHMENT_BYTES:?required}"
+  APP_CONFIG__APP__RECEIPT_HOURS: "${APP_CONFIG__APP__RECEIPT_HOURS:?required}"
+  APP_CONFIG__APP__LOGIN_PER_MINUTE: "${APP_CONFIG__APP__LOGIN_PER_MINUTE:?required}"
+  APP_CONFIG__APP__REFRESH_PER_MINUTE: "${APP_CONFIG__APP__REFRESH_PER_MINUTE:?required}"
+  APP_CONFIG__APP__FAILED_ATTEMPTS: "${APP_CONFIG__APP__FAILED_ATTEMPTS:?required}"
+  APP_CONFIG__APP__LOCK_SECONDS: "${APP_CONFIG__APP__LOCK_SECONDS:?required}"
+  APP_CONFIG__APP__BASE_USER_ROLE_NAME: "${APP_CONFIG__APP__BASE_USER_ROLE_NAME:?required}"
+  APP_CONFIG__APP__DEFAULT_ROLE_ID: "${APP_CONFIG__APP__DEFAULT_ROLE_ID:?required}"
+  APP_CONFIG__APP__LOG_LEVEL: "${APP_CONFIG__APP__LOG_LEVEL:?required}"
+  APP_CONFIG__APP__STATIC_FOLDER: "${APP_CONFIG__APP__STATIC_FOLDER:?required}"
+  APP_CONFIG__APP__ALLOWED_EXTENSIONS: "${APP_CONFIG__APP__ALLOWED_EXTENSIONS:?required}"
 
 services:
   app:
-    container_name: api_business
-    build:
-      context: .
-      dockerfile: Dockerfile
+    build: .
+    environment: *app-config
+    ports: ["127.0.0.1:8000:8000"]
     stop_signal: SIGTERM
-    volumes:
-      - ./static:/home/static
-    ports:
-      - "8000:8000"
-    env_file:
-      - src/.env
-    environment:
-      APP_CONFIG__APP__DEBUG_MODE_DROP_BASE: "false"
+    stop_grace_period: 35s
+    mem_limit: 768m
+    cpus: 1.5
     depends_on:
-      pg:
-        condition: service_healthy
-      redis:
-        condition: service_started
       init-db:
         condition: service_completed_successfully
-    networks:
-      - api_business_network
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=6)"]
+      interval: 15s
+      timeout: 8s
+      retries: 4
 
   init-db:
     build: .
-    command: ["python", "-m", "src.database.init_db"]
-    env_file:
-      - src/.env
     environment:
-      APP_CONFIG__APP__DEBUG_MODE_DROP_BASE: "false"
+      <<: *app-config
+      BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:-}
+      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}
+    command: ["sh", "-ec", "alembic upgrade head && python -m src.database.init_db"]
     depends_on:
       pg:
         condition: service_healthy
-    networks:
-      - api_business_network
+    mem_limit: 512m
+    cpus: 1
 
   pg:
-    container_name: pg_api_business
     image: postgres:15
     environment:
       POSTGRES_DB: api_business
       POSTGRES_USER: user
-      POSTGRES_PASSWORD: password
-    ports:
-      - "127.0.0.1:5432:5432"
-    volumes:
-      - pg_data:/var/lib/postgresql/data
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?generate .env}
+    ports: ["127.0.0.1:5432:5432"]
+    volumes: ["pg_data:/var/lib/postgresql/data"]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U user -d api_business"]
       interval: 5s
       timeout: 5s
-      retries: 5
-    networks:
-      - api_business_network
-
-  pgadmin:
-    container_name: pgadmin_api_business
-    image: dpage/pgadmin4
-    environment:
-      PGADMIN_DEFAULT_EMAIL: admin@admin.com
-      PGADMIN_DEFAULT_PASSWORD: admin
-    ports:
-      - "127.0.0.1:5050:80"
-    depends_on:
-      - pg
-    networks:
-      - api_business_network
+      retries: 10
+    mem_limit: 1g
+    cpus: 1.5
+    stop_grace_period: 60s
 
   redis:
-    container_name: redis_api_business
     image: redis:7
-    ports:
-      - "127.0.0.1:6379:6379"
-    networks:
-      - api_business_network
+    command: ["redis-server", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+    mem_limit: 192m
+    cpus: 0.5
+
+  pgadmin:
+    profiles: ["tools"]
+    image: dpage/pgadmin4:9.5
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_EMAIL:-admin@example.com}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD:-}
+    ports: ["127.0.0.1:5050:80"]
+    mem_limit: 512m
+    cpus: 0.5
 
   prometheus:
     profiles: ["monitoring"]
     image: prom/prometheus:v2.52.0
-    volumes:
-      - ./prometheus/config.yml:/etc/prometheus/prometheus.yml
-    ports:
-      - "9090:9090"
-    networks:
-      - api_business_network
+    volumes: ["./prometheus/config.yml:/etc/prometheus/prometheus.yml:ro"]
+    ports: ["127.0.0.1:9090:9090"]
+    mem_limit: 512m
+    cpus: 0.5
 
   grafana:
     profiles: ["monitoring"]
-    image: grafana/grafana:5.1.0
+    image: grafana/grafana:11.6.1
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-}
+      GF_USERS_ALLOW_SIGN_UP: "false"
     volumes:
-      - ./grafana/dashboards:/etc/grafana/provisioning/dashboards
-    ports:
-      - "3000:3000"
-    networks:
-      - api_business_network
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ["127.0.0.1:3000:3000"]
+    mem_limit: 512m
+    cpus: 0.5
 
 volumes:
   pg_data:
-
-networks:
-  api_business_network:
-    driver: bridge

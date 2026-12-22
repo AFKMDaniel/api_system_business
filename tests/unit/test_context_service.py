@@ -29,14 +29,14 @@ async def test_get_team_raises_when_missing():
 async def test_has_team_role_matches_requested_role():
     repo = SimpleNamespace(get_team_role=AsyncMock(return_value="manager"))
     service = ContextService(repo)
-    assert await service.has_team_role(5, 3, {TeamRole.manager}) is True
+    assert await service.has_team_role(5, 3, {TeamRole.manager}) is TeamRole.manager
 
 
 @pytest.mark.asyncio
-async def test_has_team_role_returns_false_for_other_role():
+async def test_has_team_role_returns_none_for_other_role():
     repo = SimpleNamespace(get_team_role=AsyncMock(return_value="employee"))
     service = ContextService(repo)
-    assert await service.has_team_role(5, 3, {TeamRole.manager}) is False
+    assert await service.has_team_role(5, 3, {TeamRole.manager}) is None
 
 
 @pytest.mark.asyncio
@@ -59,4 +59,4 @@ async def test_has_team_role_supports_generator_iterables():
     repo = SimpleNamespace(get_team_role=AsyncMock(return_value="manager"))
     service = ContextService(repo)
     roles = (role for role in [TeamRole.manager])
-    assert await service.has_team_role(5, 3, roles) is True
+    assert await service.has_team_role(5, 3, roles) is TeamRole.manager

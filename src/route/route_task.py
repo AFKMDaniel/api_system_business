@@ -1,9 +1,12 @@
 from typing import Annotated, List
 
-from fastapi import APIRouter, Depends
+
+from fastapi import APIRouter, Depends, Response, UploadFile
 
 from src.repositories.task_repository import TaskRepository
 from src.services.task_service import TaskService
+from src.services.attachment_service import AttachmentService
+from src.repositories.attachment_repository import AttachmentRepository
 from src.scheme.schemas_task import (
     OutAVGGradeTaskSchema,
     TaskCreateSchema,
@@ -11,7 +14,8 @@ from src.scheme.schemas_task import (
     UpdateTaskSchema,
     UpdateTaskCommentSchema,
     UpdateTaskStageSchema, UpdateTaskExecutorSchema,
-    WorkflowNoteKind, WorkflowNoteRead
+    WorkflowNoteKind, WorkflowNoteRead,
+    AttachmentRead
 )
 from src.core.context.base_context import (
     BaseContext,
@@ -20,7 +24,7 @@ from src.core.context.base_context import (
     DateFilter,
     build_service)
 
-route_task = APIRouter(prefix="/api/teams/{team_id}/tasks", tags=["Tasks"])
+route_task = APIRouter(prefix="/teams/{team_id}/tasks", tags=["Tasks"])
 
 
 @route_task.get("", status_code=200, response_model=List[TaskSchema])
@@ -62,7 +66,7 @@ async def get_latest_comments(
                               service_cls=TaskService,
                               session=ctx.session,
                               ctx=ctx)
-    return await serv_fact(ctx).get_workflow_notes(WorkflowNoteKind.LATEST_COMMENT)
+    return await serv_fact.get_workflow_notes(WorkflowNoteKind.LATEST_COMMENT)
 
 
 @route_task.get("/{task_id}/return-reasons", response_model=list[WorkflowNoteRead])
@@ -76,7 +80,7 @@ async def get_return_reasons(
                               service_cls=TaskService,
                               session=ctx.session,
                               ctx=ctx)
-    return await serv_fact(ctx).get_workflow_notes(WorkflowNoteKind.RETURN_REASON)
+    return await serv_fact.get_workflow_notes(WorkflowNoteKind.RETURN_REASON)
 
 
 @route_task.get("/{task_id}/transactions", status_code=200, response_model=list[dict])
@@ -93,6 +97,43 @@ async def get_task_stage_transactions(
         ctx=ctx,
     )
     return await serv_fact.get_task_stage_transactions()
+
+
+@route_task.get("/{task_id}/attachments/", response_model=list[AttachmentRead])
+async def attachments(
+    ctx: Annotated[BaseContext,Depends(build_context_with_filters())],
+):
+    serv_fact = build_service(
+        repository_cls=AttachmentRepository,
+        service_cls=AttachmentService,
+        session=ctx.session,
+        ctx=ctx,
+    )
+    return await serv_fact.recent()
+
+
+@route_task.post("/{task_id}/attachments/", status_code=201, response_model=AttachmentRead)
+async def upload(ctx: Annotated[BaseContext,Depends(build_context_with_filters())],
+                 file: UploadFile):
+    serv_fact = build_service(
+        repository_cls=AttachmentRepository,
+        service_cls=AttachmentService,
+        session=ctx.session,
+        ctx=ctx,
+    )
+    return await serv_fact.add(file)
+
+
+@route_task.get("/{task_id}/attachments/{attachment_id}", response_class=Response)
+async def download(ctx: Annotated[BaseContext,Depends(build_context_with_filters())],
+                   attachment_id: int):
+    serv_fact = build_service(
+        repository_cls=AttachmentRepository,
+        service_cls=AttachmentService,
+        session=ctx.session,
+        ctx=ctx,
+    )
+    return await serv_fact.get(attachment_id)
 
 
 @route_task.get("/{task_id}", status_code=200, response_model=TaskSchema)

@@ -1,16 +1,23 @@
+from starlette.concurrency import run_in_threadpool
+
+from src.core.security import hash_password as hsp
+from src.database.config import settings
 from src.exceptions import exceptions as c_exp
 from src.logger.logger import logger
-from src.core.security import hash_password as hsp
-from src.core.security import jwt_token
-from src.database.config import settings
 from src.models.model_user import User
 from src.scheme.schemas_user import CreateUserScheme, UpdateUserScheme
+from src.core.security.idempotency_service import claim
 
 
 class UserService:
     def __init__(self, repo, context=None):
         self.repo = repo
         self.ctx = context
+
+    async def profile(self):
+        user = self.ctx.current_user
+        memberships = await self.repo.memberships(user.id, self.ctx.pagination)
+        return dict(id=user.id, email=user.email, roles=user.roles, team_memberships=memberships)
 
     async def get_user_id(self, user_id: int):
         result = await self.repo.get(user_id)
@@ -26,28 +33,26 @@ class UserService:
 
     async def login(self, form):
         user = await self.repo.get_by_email(form.username)
-        if not user or not user.is_active or not hsp.verify_password(
-                form.password, user.hashed_password
+        if (
+            not user
+            or not user.is_active
+            or not await run_in_threadpool(hsp.verify_password, form.password, user.hashed_password)
         ):
             raise c_exp.InvalidCredentialsError()
 
-        access_token = str(
-            await jwt_token.create_token({"sub": str(user.id)})
-        )
-        logger.debug(f"Create access token by user id: {user.id} - {user.email}")
-
-        return access_token, user
+        return user
 
     async def create_user(self, data: CreateUserScheme) -> User:
+        key = self.ctx.idmp_key if self.ctx.idmp_key else None
+        if key:
+            await claim(self.repo.session, key, ("register", data.email.casefold()))
         if await self.repo.get_by_email(data.email) is not None:
             raise c_exp.UserAlreadyExistsError()
 
-        hashed_password = hsp.hash_password(data.password)
+        hashed_password = await run_in_threadpool(hsp.hash_password, data.password)
 
-        role = await self.repo.get_default_role(
-            settings.app.default_role_id
-        )
-        if role is None:
+        role = await self.repo.get_default_role(settings.app.default_role_id)
+        if role is None or role.name != settings.app.base_user_role_name:
             raise c_exp.ConfigurationError(
                 "Default user role is missing; initialize RBAC reference data first"
             )
@@ -60,7 +65,7 @@ class UserService:
 
         return await self.repo.create(user)
 
-    async def update_user(self, data: UpdateUserScheme) -> User | None:
+    async def update_user(self, data: UpdateUserScheme) -> dict:
 
         user = self.ctx.current_user
         logger.info(f"Update User_id: {user.id}")
@@ -76,9 +81,11 @@ class UserService:
             user.email = update_data["email"]
 
         if "password" in update_data:
-            user.hashed_password = hsp.hash_password(update_data["password"])
+            user.hashed_password = await run_in_threadpool(hsp.hash_password, update_data["password"])
+            await self.repo.revoke_sessions(user.id)
 
-        return await self.repo.update(user)
+        await self.repo.update(user)
+        return await self.profile()
 
     async def delete_user(self):
         logger.warning(f"Deleting user: id={self.ctx.current_user.id}")
@@ -91,9 +98,7 @@ class UserService:
                 "User deletion blocked due to related tasks: user_id=%s",
                 user.id,
             )
-            raise c_exp.TaskStatusError(
-                "User has assigned or closed tasks"
-            )
+            raise c_exp.TaskStatusError("User has assigned or closed tasks")
 
         await self.repo.delete(self.ctx.current_user)
         return {"message": "User deleted successfully"}

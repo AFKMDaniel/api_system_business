@@ -142,7 +142,9 @@ async def test_refresh_token_rotates_cookie(ac: AsyncClient, admin_auth):
     new_refresh = response.cookies.get("refresh_token")
     assert new_refresh and new_refresh != old_refresh
 
-    replay = await ac.post("/api/jwt/refresh", cookies={"refresh_token": old_refresh})
+    ac.cookies.clear()
+    ac.cookies.set("refresh_token", old_refresh)
+    replay = await ac.post("/api/jwt/refresh")
     assert replay.status_code == 401, replay.text
 
 

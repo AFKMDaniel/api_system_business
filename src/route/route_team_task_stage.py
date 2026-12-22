@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends
 from src.repositories.task_stage_repository import StageRepository
 from src.services.task_stage_services import StageManagementService
 from src.scheme.schemas_task_stage import (
+    StageType,
     StageSchema,
     StageSchemaRead,
     StageCreate,
@@ -20,21 +21,19 @@ from src.core.context.base_context import (
     build_context_with_filters,
     build_service)
 
-route_stage = APIRouter(prefix="/api/teams/{team_id}/stage", tags=["Stage"])
+route_stage = APIRouter(prefix="/teams/{team_id}/stage", tags=["Stage"])
 
 
 @route_stage.get("", status_code=200, response_model=StageSchema)
 async def get_all_stage(
-        ctx: Annotated[
-            BaseContext,
-            Depends(build_context_with_filters())
-        ],
+        ctx: Annotated[BaseContext, Depends(build_context_with_filters())],
+        stage_type: StageType | None = None,
 ):
     serv_fact = build_service(repository_cls=StageRepository,
                               service_cls=StageManagementService,
                               session=ctx.session,
                               ctx=ctx)
-    return await serv_fact.get_stages_by_team_id()
+    return await serv_fact.get_stages_by_team_id(stage_type=stage_type)
 
 
 @route_stage.get("/board", response_model=BoardRead)
@@ -48,9 +47,11 @@ async def get_board_config(
 @route_stage.get("/transitions", response_model=TransitionsConfigRead)
 async def get_stage_transitions(
         ctx: Annotated[BaseContext, Depends(build_context_with_filters())],
+        from_stage_id: int | None = None,
+        to_stage_id: int | None = None,
 ):
     serv_fact = build_service(StageRepository, StageManagementService, ctx.session, ctx)
-    return await serv_fact.get_transitions()
+    return await serv_fact.get_transitions(source=from_stage_id, target=to_stage_id)
 
 
 @route_stage.get("/{stage_id}", status_code=200, response_model=StageSchemaRead)
@@ -147,4 +148,4 @@ async def replace_transitions_task_stage(
                               service_cls=StageManagementService,
                               session=ctx.session,
                               ctx=ctx)
-    return await serv_fact.replace_transitions(transitions=data.transitions)
+    return await serv_fact.replace_transitions(data)

@@ -10,6 +10,7 @@ from sqlalchemy import func, select
 
 from src.database.config import settings
 from src.main import app
+from src.models.model_jwt import RefreshToken
 from src.models.model_tasks import TaskComment, TaskWorkflowNote
 from src.models.model_team import Team, TeamMember
 from src.models.model_user import Role, User
@@ -21,7 +22,7 @@ pytestmark = pytest.mark.asyncio
 
 def headers(user_id):
     token = jwt.encode(
-        {"sub": str(user_id), "type": "access", "exp": datetime.now(UTC) + timedelta(hours=1)},
+        {"sid": user_id, "sub": str(user_id), "type": "access", "exp": datetime.now(UTC) + timedelta(hours=1)},
         settings.jwt.secret_key,
         algorithm=settings.jwt.algorithm,
     )
@@ -48,6 +49,10 @@ async def workflow(database):
             for name in ("admin", "manager", "employee", "other", "outsider")
         ]
         session.add_all([admin, manager, employee, other, outsider])
+        await session.commit()
+        for user in (admin, manager, employee, other, outsider):
+            session.add(RefreshToken(id=user.id, user_id=user.id, token=uuid4().hex,
+                                     expires_at=datetime.now(UTC) + timedelta(hours=1)))
         await session.commit()
         team = await TeamRepository(session).create(
             Team(name="Test team", invite_code=str(uuid4()))

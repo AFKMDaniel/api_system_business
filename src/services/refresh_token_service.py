@@ -1,11 +1,16 @@
 from datetime import UTC, datetime, timedelta
-import uuid
+from hashlib import sha256
+from secrets import token_urlsafe
 
-from src.logger.logger import logger
 from src.core.security import jwt_token
 from src.database.config import settings
-from src.models.model_jwt import RefreshToken
 from src.exceptions import exceptions as c_exp
+from src.models.model_jwt import RefreshToken
+from src.core.security.idempotency_service import claim
+
+
+def digest(token: str) -> str:
+    return sha256(token.encode()).hexdigest()
 
 
 class RefreshTokenService:
@@ -13,29 +18,28 @@ class RefreshTokenService:
         self.repo = repo
         self.ctx = context
 
-    async def delete_refresh_token(self, token: str) -> None:
-        logger.debug("Attempting to delete refresh token")
+    async def logout(self, refresh: str | None, bearer: str | None, key=None):
+        if bearer:
+            user_id, sid = jwt_token.decode_access(bearer)
+            if key and await self.repo.lock_session(user_id, sid):
+                await claim(self.repo.session, key, ("logout", sid))
+            await self.repo.revoke_session(user_id, sid)
+        elif refresh:
+            await self.delete_refresh_token(refresh, key)
 
-        token_obj = await self.repo.get(token=token)
+    async def delete_refresh_token(self, token: str, key=None) -> None:
+        current = await self.repo.get(token=digest(token), for_update=True)
+        if current:
+            if key:
+                await claim(self.repo.session, key, ("logout", current.id))
+            await self.repo.delete(current)
 
-        if token_obj:
-            await self.repo.delete(token=token_obj)
-            logger.info(f"Refresh token deleted (id={token_obj.id})")
+    async def create_refresh_token(self, user_id: int, key=None):
+        if key:
+            await claim(self.repo.session, key, ("login", user_id))
+        return await self._issue(RefreshToken(user_id=user_id))
 
-    async def create_refresh_token(self, user_id: int):
-        logger.debug(f"Creating refresh token for user_id={user_id}")
-
-        new_refresh = str(uuid.uuid4())
-        refresh_obj = RefreshToken(
-            user_id=user_id,
-            token=new_refresh,
-            expires_at=datetime.now(UTC) + timedelta(days=settings.jwt.refresh_expire_days),
-        )
-        await self.repo.create(refresh_obj)
-        logger.info(f"Refresh token created for user_id={user_id}")
-        return new_refresh
-
-    async def update_refresh_token(self, refresh_token: str):
+    async def update_refresh_token(self, refresh_token: str, idmp_key=None):
         """
         Rotates refresh token and issues new access + refresh tokens.
 
@@ -54,31 +58,22 @@ class RefreshTokenService:
                 (tokens, error_code)
                 error_code: "invalid" | "expired" | None
         """
-
-        logger.info("Starting refresh token rotation")
-        token_in_db = await self.repo.get(token=refresh_token, for_update=True)
-
-        if not token_in_db:
-            logger.warning("Refresh token rotation failed: invalid token")
+        current = await self.repo.get(token=digest(refresh_token), for_update=True)
+        if not current:
             raise c_exp.InvalidRefreshTokenError()
-
-        if token_in_db.expires_at < datetime.now(UTC):
-            logger.warning(f"Refresh token expired: user_id={token_in_db.user_id}")
+        if current.expires_at <= datetime.now(UTC):
             raise c_exp.ExpiredRefreshTokenError()
-
-        if not await self.repo.is_active_user(token_in_db.user_id):
+        if not await self.repo.is_active_user(current.user_id):
             raise c_exp.InvalidRefreshTokenError()
+        if idmp_key:
+            await claim(self.repo.session, idmp_key, ("refresh", current.id))
+        return await self._issue(current)
 
-        new_refresh = str(uuid.uuid4())
-        new_token_obj = RefreshToken(
-            user_id=token_in_db.user_id,
-            token=new_refresh,
-            expires_at=datetime.now(UTC) + timedelta(days=settings.jwt.refresh_expire_days),
-        )
-
-        access_token = await jwt_token.create_token({"sub": str(token_in_db.user_id)})
-        await self.repo.rotate(token_in_db, new_token_obj)
-
-        logger.info(f"Token rotation success: user_id={token_in_db.user_id}")
-
-        return {"access_token": access_token, "refresh_token": new_refresh}
+    async def _issue(self, session: RefreshToken):
+        # The session id survives rotation, while the old secret stops working.
+        raw = token_urlsafe(32)
+        session.token = digest(raw)
+        session.expires_at = datetime.now(UTC) + timedelta(days=settings.jwt.refresh_expire_days)
+        await self.repo.create(session)
+        access = await jwt_token.create_token({"sub": str(session.user_id), "sid": session.id})
+        return {"access_token": access, "refresh_token": raw}

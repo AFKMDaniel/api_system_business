@@ -15,7 +15,7 @@ def set_refresh_cookie(response: Response, refresh_token: str) -> None:
 
 
 def delete_refresh_cookie(response: Response) -> None:
-    response.delete_cookie(key="refresh_token")
+    response.delete_cookie(key="refresh_token", secure=settings.app.cookie_secure, httponly=True)
 
 
 def set_access_cookie(response: Response, access_token: str) -> None:
@@ -30,4 +30,4 @@ def set_access_cookie(response: Response, access_token: str) -> None:
 
 
 def delete_access_cookie(response: Response) -> None:
-    response.delete_cookie(key="access_token")
+    response.delete_cookie(key="access_token", secure=settings.app.cookie_secure, httponly=True)

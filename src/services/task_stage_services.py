@@ -1,14 +1,22 @@
-from collections.abc import Iterable
-
+from src.database.database import RedisStageService
 from src.exceptions import exceptions as c_exp
 from src.logger.logger import logger
-from src.scheme.schemas_team import TeamRole
 from src.models.model_tasks import TeamTaskStage
 from src.scheme.schemas_task_stage import (
-    StageCreate, StageSchemaRead, StageSchema, BoardRead, TransitionsConfigRead, UpdateStageRename,
-    StageType, TransitionItem, TransitionReplaceRequest, StageMove, StageOrderRequest,
+    BoardRead,
+    StageCreate,
+    StageMove,
+    StageOrderRequest,
+    StageSchema,
+    StageSchemaRead,
+    StageType,
+    TransitionItem,
+    TransitionReplaceRequest,
+    TransitionsConfigRead,
+    UpdateStageRename,
 )
-from src.database.database import RedisStageService
+from src.scheme.schemas_team import TeamRole
+from src.core.security.idempotency_service import claim
 
 
 class StageManagementService:
@@ -60,18 +68,18 @@ class StageManagementService:
         if open_count != 1 or end_count != 1:
             raise c_exp.InvalidWorkflowStructureError("Exactly one OPEN and one END required")
 
-    async def get_stages_by_team_id(self):
+    async def get_stages_by_team_id(self, stage_type=None):
 
         await self.ctx.require_admin_or_team_role_or_executor(
             team_role={TeamRole.manager, TeamRole.employee}
         )
         team_id = self.ctx.scope.team_id
 
-        stages = await self.repo.get(team_id)
-        if not stages:
-            logger.warning(f"Team no found with ID: {team_id}")
-            raise c_exp.TeamNotFoundError()
-
+        page = self.ctx.pagination
+        stages = await self.repo.get(
+            team_id=team_id, limit=page.limit, offset=page.offset,
+            search=page.search, stage_type=stage_type,
+        )
         return StageSchema(
             team_id=team_id,
             stages=[StageSchemaRead.from_orm_stage(stage) for stage in stages],
@@ -106,6 +114,15 @@ class StageManagementService:
                 logger.warning(f"Team no found with ID: {team_id}")
                 raise c_exp.TeamNotFoundError()
 
+            receipt = await claim(
+                self.ctx.session, self.ctx.idmp_key,
+                ("stage", self.ctx.current_user.id, team_id), data.model_dump()
+            )
+            if receipt and receipt.resource_id:
+                stage = await self.repo.get_stage_id(team_id, receipt.resource_id)
+                if not stage:
+                    raise c_exp.StageNotFoundError()
+                return stage
             stages = await self.repo.get(team_id)
             if not stages:
                 logger.warning("Stage not found")
@@ -133,7 +150,10 @@ class StageManagementService:
                 position=position,
             )
 
-            saved = await self.repo.create(stage=stage)
+            saved = await self.repo.create(
+                stage, receipt, stages[position - 1].id, stages[position].id
+            )
+            await RedisStageService(self.ctx.redis).invalidate_team_transitions(team_id)
             logger.info("Stage created: stage_id=%s", saved.id)
             return saved
 
@@ -156,8 +176,12 @@ class StageManagementService:
                 or not 1 <= data.position < stages[-1].position):
             raise c_exp.InvalidStageOperationError("Only MIDDLE positions can be moved")
 
-        await self.repo.move_middle(team_id, stage.id, stage.position, data.position)
-        return await self.get_stages_by_team_id()
+        current = [item.id for item in stages]
+        desired = current.copy()
+        desired.insert(data.position, desired.pop(stage.position))
+        if desired == current:
+            return StageSchema(team_id=team_id, stages=stages)
+        return await self._save_order(team_id, current, desired)
 
     async def replace_stage_order(self, data: StageOrderRequest) -> StageSchema:
         team_id = self.ctx.scope.team_id
@@ -183,12 +207,11 @@ class StageManagementService:
         if desired[0] != current[0] or desired[-1] != current[-1]:
             raise c_exp.InvalidStageOperationError("OPEN must be first and END last")
 
-        positions = {
-            stage_id: position
-            for position, stage_id in enumerate(desired)
-            if stage_id != current[position]
-        }
-        reordered = await self.repo.replace_order(team_id, positions)
+        return await self._save_order(team_id, current, desired)
+
+    async def _save_order(self, team_id, current, desired):
+        reordered = await self.repo.replace_order(team_id, current, desired)
+        await RedisStageService(self.ctx.redis).invalidate_team_transitions(team_id)
         return StageSchema(team_id=team_id, stages=[
             StageSchemaRead.model_validate(stage) for stage in reordered
         ])
@@ -263,12 +286,20 @@ class StageManagementService:
         result = await self.repo.get_list_transitions(team_id)
         return [
             TransitionItem.model_validate(item).model_dump(mode="json")
-            for item in result.scalars().all()
+            for item in result
         ]
 
-    async def get_transitions(self) -> TransitionsConfigRead:
-        board = await self.get_board_config()
-        return TransitionsConfigRead(team_id=board.team_id, transitions=board.transitions)
+    async def get_transitions(self, source=None, target=None):
+        page = self.ctx.pagination
+        permission = await self.ctx.require_admin_or_team_role_or_executor(
+            team_role={TeamRole.manager, TeamRole.employee}
+        )
+        team_id = self.ctx.scope.team_id
+        rows = await self.repo.transition_page(
+            team_id=team_id, privileged=permission.is_admin or permission.is_manager,
+            limit=page.limit, offset=page.offset, search=page.search, source=source, target=target,
+        )
+        return TransitionsConfigRead(team_id=team_id, transitions=rows)
 
     async def get_board_config(self) -> BoardRead:
         permission = await self.ctx.require_admin_or_team_role_or_executor(
@@ -284,6 +315,7 @@ class StageManagementService:
             return await self._load_transitions(team_id)
 
         matrix = await redis.get_team_transitions(team_id, loader)
+        self.validate_structure(stages)
         end_id = stages[-1].id
         matrix = [
             dict(item, requires_privilege=True)
@@ -300,27 +332,45 @@ class StageManagementService:
             ],
         )
 
-    async def replace_transitions(
-        self, transitions: Iterable[TransitionItem]
-    ) -> TransitionsConfigRead:
+    @staticmethod
+    def _rules(rows):
+        return {(row["from_stage_id"], row["to_stage_id"]): row["requires_privilege"] for row in rows}
+
+    async def replace_transitions(self, data: TransitionReplaceRequest) -> TransitionsConfigRead:
         team_id = self.ctx.scope.team_id
         await self.ctx.require_admin_or_team_role_or_executor()
         if not await self.repo.check_team(team_id):
             raise c_exp.TeamNotFoundError()
-        items = TransitionReplaceRequest(transitions=list(transitions)).transitions
-        stages = await self.repo.get(team_id)
-        valid_ids = {stage.id for stage in stages}
+        # Compare the original board under the same team lock as the replacement.
+        stages = await self.repo.get(team_id, refresh=True)
+        if data.expected_stage_ids is not None and data.expected_stage_ids != [s.id for s in stages]:
+            raise c_exp.StageOrderConflictError()
+        if data.expected_transitions is not None:
+            current = await self._load_transitions(team_id)
+            expected = [item.model_dump() for item in data.expected_transitions]
+            if self._rules(current) != self._rules(expected):
+                raise c_exp.StageOrderConflictError("Transitions changed, refresh the board")
+
+        positions = {stage.id: stage.position for stage in stages}
         end_ids = {stage.id for stage in stages if stage.stage_type == StageType.END}
         normalized = []
-        for item in items:
-            if not {item.from_stage_id, item.to_stage_id} <= valid_ids:
+        for item in data.transitions:
+            if not {item.from_stage_id, item.to_stage_id} <= positions.keys():
                 raise c_exp.StageNotFoundError()
             normalized.append((item.from_stage_id, item.to_stage_id,
                                item.requires_privilege or bool(end_ids & {item.from_stage_id, item.to_stage_id})))
+        # A shortcut may complement the normal path, never replace its steps.
+        pairs = {(positions[a], positions[b]) for a, b, _ in normalized}
+        if any(end > start + 1 for start, end in pairs):
+            for start in range(len(stages) - 1):
+                if (start, start + 1) not in pairs:
+                    raise c_exp.TaskStatusError(
+                        f"Missing primary transition {start} -> {start + 1}"
+                    )
         result = await self.repo.get_transitions(team_id, normalized)
         await RedisStageService(self.ctx.redis).invalidate_team_transitions(team_id)
         return TransitionsConfigRead(
             team_id=team_id,
             transitions=[TransitionItem.model_validate(item)
-                         for item in result.scalars().all()],
+                         for item in result],
         )

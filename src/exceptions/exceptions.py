@@ -39,6 +39,26 @@ class StageOrderConflictError(AppError):
     detail = "Stage order changed; refresh the board"
 
 
+class CreationConflictError(AppError):
+    status_code = 409
+    detail = "Idempotency key already used with a different payload"
+
+
+class AttachmentError(AppError):
+    status_code = 422
+    detail = "Invalid attachment"
+
+
+class AttachmentTooLargeError(AppError):
+    status_code = 413
+    detail = "Attachment limit exceeded"
+
+
+class AttachmentNotFoundError(AppError):
+    status_code = 404
+    detail = "Attachment not found"
+
+
 class UserAlreadyExistsError(AppError):
     status_code = 409
     detail = "Email already registered"

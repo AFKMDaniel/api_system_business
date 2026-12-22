@@ -53,9 +53,6 @@ class TaskSchema(BaseModel):
     description: str
     title: str
 
-    latest_comment: str | None = None
-    return_reason: str | None = None
-
     stage: StageSchemaRead
     change_stage_at: datetime
 
@@ -68,6 +65,7 @@ class TaskSchema(BaseModel):
 
 
 class TaskCreateSchema(BaseModel):
+    latest_comment: TaskCommentText | None = None
     executor_user_id: int | None = None
 
     description: str
@@ -117,3 +115,33 @@ class WorkflowNoteRead(BaseModel):
     text: str
     created_at: datetime
     user_id: int | None
+
+
+class ActivityRead(BaseModel):
+    id: int
+    team_id: int
+    author_id: int
+    task_id: int | None
+    recipient_id: int | None
+    action: str
+    details: dict
+    created_at: datetime
+
+
+class WorkloadRead(BaseModel):
+    executor_user_id: int | None
+    active: int
+    overdue_deadline: int
+
+
+class WorkloadData(BaseModel):
+    executor_user_id: int | None = None
+    overdue_deadline: bool | None = None
+
+
+class AttachmentRead(BaseModel):
+    id: int
+    task_id: int
+    user_id: int
+    name: str
+    created_at: datetime

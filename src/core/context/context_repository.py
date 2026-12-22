@@ -1,3 +1,4 @@
+from sqlalchemy.orm import raiseload
 from sqlalchemy import select, exists
 
 from src.database.database import SessionDep
@@ -11,7 +12,7 @@ class ContextRepository:
 
     async def get_team(self, team_id: int) -> Team | None:
         return await self.session.scalar(
-            select(Team).where(Team.id == team_id)
+            select(Team).options(raiseload("*")).where(Team.id == team_id)
         )
 
     async def get_team_role(

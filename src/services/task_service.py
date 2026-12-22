@@ -1,23 +1,24 @@
-from datetime import datetime, UTC
+from datetime import UTC, datetime
+from hashlib import sha256
 
-from src.database.database import RedisStageService
-from src.database.team_config import DEFAULT_FLAGS, WORKFLOW_NOTES
+from src.database.team_config import WORKFLOW_NOTES, DEFAULT_FLAGS
 from src.exceptions import exceptions as c_exp
 from src.logger.logger import logger
 from src.models.model_tasks import Task, TeamTaskStage
+from src.repositories.activity_repository import ActivityRepository
 from src.scheme.schemas_task import (
     TaskCreateSchema,
-    UpdateTaskSchema,
     UpdateTaskCommentSchema,
     UpdateTaskExecutorSchema,
+    UpdateTaskSchema,
     UpdateTaskStageSchema,
     WorkflowNoteKind,
 )
+from src.scheme.schemas_task_stage import StageSchemaRead, StageType
 from src.scheme.schemas_team import (
     TeamConfigRead,
+    TeamRole,
 )
-from src.scheme.schemas_task_stage import StageSchemaRead, StageType
-from src.scheme.schemas_team import TeamRole
 from src.utils.utils import make_date_range, normalize_date_range
 
 
@@ -26,6 +27,12 @@ class TaskService:
     def __init__(self, repo, context=None):
         self.repo = repo
         self.ctx = context
+
+    def _audit(self, task: Task, action: str, **details):
+        ActivityRepository(self.ctx.session).record(
+            self.ctx.current_user.id, task.team_id, action, task_id=task.id,
+            recipient_id=task.executor_user_id, **details
+        )
 
     @staticmethod
     def _current_stage(task: Task) -> TeamTaskStage:
@@ -67,7 +74,7 @@ class TaskService:
         return TeamConfigRead(team_id=team_id, flags=flags, comments_enabled=WORKFLOW_NOTES in flags)
 
     async def _record_notes(
-        self, task: Task, *, returning=False, return_reason=None, latest_comment=None
+            self, task: Task, *, returning=False, return_reason=None, latest_comment=None
     ):
         if not returning and return_reason is None and latest_comment is None:
             return
@@ -110,6 +117,7 @@ class TaskService:
         executor_user_id = self.ctx.filters.executor_user_id
         start_date = self.ctx.filters.start_date
         end_date = self.ctx.filters.end_date
+        page = self.ctx.pagination
 
         logger.debug(
             f"Fetching tasks: user_id={user_id}, team_id={team_id}, "
@@ -143,20 +151,28 @@ class TaskService:
         tasks = await self.repo.get(
             team_id=team_id,
             executor_user_id=executor_user_id,
-            start_dt=start_date, end_dt=end_date)
-
+            stage_id=self.ctx.scope.stage_id,
+            start_dt=start_date, end_dt=end_date,
+            limit=page.limit,
+            offset=page.offset,
+            search=page.search,
+        )
         return tasks
 
     async def get_task_stage_transactions(self) -> list[dict]:
         """Return durable stage-change history from PostgreSQL."""
         team_id = self.ctx.scope.team_id
         task_id = self.ctx.scope.task_id
+        page = self.ctx.pagination
         await self.ctx.require_admin_or_team_role_or_executor(
             team_role={TeamRole.manager, TeamRole.employee},
             check_executor=True,
         )
         await self.task_stmt(task_id=task_id, team_id=team_id)
-        return await self.repo.get_stage_history(task_id)
+
+        return await self.repo.get_stage_history(
+            task_id=task_id, limit=page.limit, offset=page.offset, search=page.search
+        )
 
     async def get_avg_grade_task_make_date_range(self):
 
@@ -204,11 +220,20 @@ class TaskService:
 
         user_id = self.ctx.current_user.id
         team_id = self.ctx.scope.team_id
+        key = self.ctx.idmp_key
 
         logger.info(f"Creating task: user_id={user_id}, team_id={team_id}")
 
         await self.ctx.require_admin_or_team_role_or_executor()
         await self.repo.lock_team(team_id)
+
+        if key:
+            fingerprint = sha256(data.model_dump_json().encode()).hexdigest()
+            previous = await self.repo.check_creation_task(team_id, user_id, key)
+            if previous:
+                if previous.fingerprint != fingerprint:
+                    raise c_exp.CreationConflictError()
+                return await self.task_stmt(previous.task_id, team_id)
 
         if data.executor_user_id is not None:
             await self.validate_user_in_team(
@@ -238,18 +263,19 @@ class TaskService:
         new_task = Task(
             team_id=team_id,
             stage_id=open_stages[0].id,
+            change_stage_at=datetime.now(UTC),
             executor_user_id=data.executor_user_id,
             title=data.title,
             description=data.description,
             deadline=data.deadline,
         )
 
-        logger.info(
-            f"Task created: task_id={new_task.id}, "
-            f"stage_id={open_stages[0].id}"
-        )
-
-        return await self.repo.create(data=new_task)
+        await self.repo.create(new_task)
+        if key:
+            self.repo.remember_creation(new_task, user_id, key, fingerprint)
+        self._audit(new_task, "task.created", stage_id=new_task.stage_id)
+        await self._record_notes(new_task, latest_comment=data.latest_comment)
+        return await self.repo.update(new_task)
 
     async def update_task(
             self,
@@ -294,6 +320,7 @@ class TaskService:
             task.deadline = data.deadline
 
         logger.info(f"Task updated: task_id={task.id}")
+        self._audit(task, "task.updated", fields=sorted(changes))
 
         return await self.repo.update(task=task)
 
@@ -304,16 +331,17 @@ class TaskService:
         await self.repo.lock_team(team_id)
         permission = await self.ctx.require_admin_or_team_role_or_executor(check_executor=True)
         task = await self.task_stmt(task_id=task_id, team_id=team_id)
-        if not (permission.is_admin or permission.is_manager):
-            if task.executor_user_id != user_id or not await self.repo.validate_team(
-                user_id, team_id
-            ):
-                raise c_exp.PermissionDeniedError()
+        if not (permission.is_admin or permission.is_manager) and (
+                task.executor_user_id != user_id or not await self.repo.validate_team(user_id, team_id)
+        ):
+            raise c_exp.PermissionDeniedError()
 
         await self._record_notes(task, latest_comment=data.latest_comment)
         return await self.repo.update(task=task)
 
     async def get_workflow_notes(self, kind: WorkflowNoteKind):
+        page = self.ctx.pagination
+
         await self.ctx.require_admin_or_team_role_or_executor(
             team_role={TeamRole.manager, TeamRole.employee}
         )
@@ -323,11 +351,15 @@ class TaskService:
         config = await self.resolve_config(team_id=team_id)
         if not config.comments_enabled:
             return []
-        return await self.repo.recent_notes(task_id, kind)
+
+        return await self.repo.recent_notes(
+            task_id=task_id, kind=kind, limit=min(page.limit or 3, 3),
+            offset=page.offset, search=page.search,
+        )
 
     async def update_task_stage(
-        self,
-        data: UpdateTaskStageSchema,
+            self,
+            data: UpdateTaskStageSchema,
     ):
         """
         Author: NeroGeer
@@ -350,7 +382,6 @@ class TaskService:
         user_id = self.ctx.current_user.id
         team_id = self.ctx.scope.team_id
         task_id = self.ctx.scope.task_id
-        redis = RedisStageService(redis=self.ctx.redis)
 
         if data.stage_id is None:
             raise c_exp.TaskStatusError()
@@ -368,7 +399,7 @@ class TaskService:
         is_privileged = result.is_admin or result.is_manager
 
         if not is_privileged and (
-            not is_executor or not await self.repo.validate_team(user_id, team_id)
+                not is_executor or not await self.repo.validate_team(user_id, team_id)
         ):
             raise c_exp.PermissionDeniedError()
 
@@ -451,6 +482,7 @@ class TaskService:
 
         task.change_stage_at = datetime.now(UTC)
         task.stage_id = new_stage.id
+        self._audit(task, "task.stage", previous=old_stage.id, current=new_stage.id, grade=task.grade)
 
         logger.debug(
             f"Task stage updated: task_id={task.id}, "
@@ -502,6 +534,7 @@ class TaskService:
         if current_stage.stage_type == StageType.END:
             raise c_exp.TaskStatusError("Closed tasks cannot have an executor")
 
+        previous_executor = task.executor_user_id
         is_current_executor = data.executor_user_id == user_id
         returning = False
 
@@ -555,14 +588,15 @@ class TaskService:
             returning=returning,
             return_reason=data.return_reason,
         )
-
         logger.debug(f"Task executor updated: task_id={task.id}, executor={task.executor_user_id}")
+
+        self._audit(task, "task.executor", previous=previous_executor, current=task.executor_user_id)
 
         return await self.repo.update(task=task)
 
     async def delete_task(self):
         """
-        Deletes a task permanently from a team.
+        Soft-deletes a task from a team.
 
         Rules:
             - only admin or team manager can delete tasks
@@ -598,6 +632,7 @@ class TaskService:
         if task.executor_user_id is not None:
             raise c_exp.TaskStatusError("Assigned tasks cannot be deleted")
 
+        self._audit(task, "task.deleted")
         await self.repo.delete(task=task)
 
         logger.debug(

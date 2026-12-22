@@ -1,10 +1,11 @@
-from datetime import datetime
+from datetime import datetime, timedelta
+from hashlib import sha256
 
 from src.exceptions import exceptions as c_exp
-from src.models.model_user import PermissionResult
-
 from src.logger.logger import logger
 from src.models.model_meeting import Meeting
+from src.models.model_user import PermissionResult
+from src.repositories.team_repository import TeamRepository
 from src.scheme.schemas_meeting import MeetingCreateSchema, MeetingUpdateSchema
 from src.scheme.schemas_team import TeamRole
 from src.utils.utils import make_date_range, normalize_date_range
@@ -83,7 +84,7 @@ class MeetingService:
                      f" creator_id={user_id}")
 
         if not result_perm.is_admin:
-            if not await self.validate_user_team(user_id=user_id, team_id=team_id):
+            if await self.validate_user_team(user_id=user_id, team_id=team_id):
                 logger.warning(
                     f"Creator not in team: user_id={user_id}, team_id={team_id}"
                 )
@@ -98,10 +99,10 @@ class MeetingService:
         existing_users = set()
         team_users = set()
 
-        for user_id, team_user_id in rows:
-            existing_users.add(user_id)
+        for participant_id, team_user_id in rows:
+            existing_users.add(participant_id)
             if team_user_id is not None:
-                team_users.add(user_id)
+                team_users.add(participant_id)
 
         missing_users = participants_set - existing_users
         if missing_users:
@@ -172,6 +173,7 @@ class MeetingService:
         participant_user_id = self.ctx.filters.executor_user_id
         start_date = self.ctx.filters.start_date
         end_date = self.ctx.filters.end_date
+        page = self.ctx.pagination
 
         logger.debug(f"Fetching meetings: user_id={user_id}, team_id={team_id}")
 
@@ -198,12 +200,14 @@ class MeetingService:
                 team_id=team_id
             )
 
-        result = await self.repo.get(
+        return await self.repo.get(
             team_id=team_id,
             participant_user_id=participant_user_id,
-            start_dt=start_date, end_dt=end_date)
-
-        return result
+            start_dt=start_date, end_dt=end_date,
+            limit=page.limit,
+            offset=page.offset,
+            search=page.search,
+        )
 
     async def create_meeting(
         self,
@@ -218,11 +222,22 @@ class MeetingService:
             - conflict checks (via service layer)
         """
 
+        fingerprint = None
+        key = self.ctx.idmp_key
         user_id = self.ctx.current_user.id
         team_id = self.ctx.scope.team_id
 
         logger.info(f"Create meeting: user_id={user_id}, team_id={team_id}")
         result_perm = await self.ctx.require_admin_or_team_role_or_executor()
+
+        if key:
+            await TeamRepository(self.ctx.session).lock_team(team_id)
+            fingerprint = sha256(data.model_dump_json().encode()).hexdigest()
+            previous = await self.repo.check_creation_meet(team_id, user_id, key)
+            if previous:
+                if previous.fingerprint != fingerprint:
+                    raise c_exp.CreationConflictError()
+                return await self.get_meeting(team_id, previous.meeting_id)
 
         participants_set: set[int] = set(data.participants or [])
 
@@ -244,7 +259,8 @@ class MeetingService:
             description=data.description,
         )
 
-        return await self.repo.create(meeting=meeting, participants_set=participants_set)
+        return await self.repo.create(meeting=meeting, participants_set=participants_set,
+                                      key=key, fingerprint=fingerprint)
 
     async def update_meeting(
         self,
@@ -280,7 +296,7 @@ class MeetingService:
         new_start = data.start_time or meeting.start_time
         new_end = data.end_time or meeting.end_time
 
-        if new_end <= new_start:
+        if new_end <= new_start or new_end - new_start > timedelta(hours=24):
             raise c_exp.InvalidTimeRangeError()
 
         if not result_perm.is_admin and meeting.creator_id != user_id:

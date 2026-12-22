@@ -1,11 +1,15 @@
+from sqlalchemy.ext.asyncio import async_object_session
 from sqladmin import ModelView
 from sqladmin.filters import BooleanFilter
+from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from wtforms import PasswordField
 from wtforms.validators import Optional
 
 from src.core.security.hash_password import hash_password
 from src.models.model_user import Permission, Role, User
+from src.repositories.user_repository import UserRepository
+from src.scheme.schemas_user import validate_password
 
 
 class UserAdmin(ModelView, model=User):
@@ -51,7 +55,12 @@ class UserAdmin(ModelView, model=User):
         password = data.get("hashed_password")
 
         if password:
-            hashed = hash_password(password)
+            hashed = await run_in_threadpool(hash_password, validate_password(password))
+            if not is_created:
+                session = async_object_session(model)
+                if session is None:
+                    raise RuntimeError("Password updates require an active admin session")
+                await UserRepository(session).revoke_sessions(model.id)
             model.hashed_password = hashed
             data["hashed_password"] = hashed
         elif is_created:

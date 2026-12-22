@@ -33,7 +33,11 @@ def verify_password(password: str, hashed: str) -> bool:
     """
     logger.debug("Verifying password against stored hash")
     try:
-        result = bcrypt.checkpw(password.encode(), hashed.encode())
+        password_bytes = password.encode("utf-8")
+
+        if len(password_bytes) > 72:
+            return False
+        result = bcrypt.checkpw(password_bytes, hashed.encode())
         logger.debug(f"Password verification result: {result}")
         return result
     except (ValueError, TypeError) as e:

@@ -89,9 +89,16 @@ class TransitionReplaceRequest(BaseModel):
 
     transitions: list[TransitionItem]
 
-    @field_validator("transitions")
+    expected_stage_ids: list[Annotated[int, Field(gt=0, strict=True)]] | None = Field(
+        default=None, min_length=2, exclude_if=lambda value: value is None
+    )
+    expected_transitions: list[TransitionItem] | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @field_validator("transitions", "expected_transitions")
     @classmethod
-    def validate_edges(cls, items: list[TransitionItem]) -> list[TransitionItem]:
+    def validate_edges(cls, items: list[TransitionItem] | None) -> list[TransitionItem] | None:
+        if items is None:
+            return None
         seen: set[tuple[int, int]] = set()
         for item in items:
             pair = (item.from_stage_id, item.to_stage_id)

@@ -2,7 +2,7 @@ from datetime import date
 from typing import Annotated, Generic, TypeVar, Type
 
 from pydantic import BaseModel, Field
-from fastapi import Depends
+from fastapi import Depends, Header, Query
 
 from src.exceptions import exceptions as c_exp
 from src.models.model_user import User
@@ -25,6 +25,12 @@ class Scope(BaseModel):
     meeting_id: int | None = None
 
 
+class Pagination(BaseModel):
+    search: str | None = Field(default=None, min_length=1, max_length=120)
+    limit: int | None = Field(default=20, ge=1, le=200)
+    offset: int = Field(default=0, ge=0)
+
+
 def build_scope(
         team_id: int | None = None,
         task_id: int | None = None,
@@ -40,6 +46,18 @@ def build_scope(
         user_id=user_id,
         comment_id=comment_id,
         meeting_id=meeting_id,
+    )
+
+
+def build_pagination(
+        search: int | None = None,
+        limit: int | None = 20,
+        offset: int | None = None,
+) -> Pagination:
+    return Pagination(
+        search=search,
+        limit=limit,
+        offset=offset,
     )
 
 
@@ -77,13 +95,17 @@ class BaseContext(Generic[F]):
             session: SessionDep,
             redis: RedisDep,
             scope: Scope | None = None,
+            pagination: Pagination | None = None,
             filters: F | None = None,
+            idmp_key: str | None = None,
     ):
         self.current_user = current_user
         self.session = session
         self.redis = redis
         self.scope = scope
+        self.pagination = pagination
         self.filters = filters
+        self.idmp_key = idmp_key
 
     def require_admin(self):
         """
@@ -203,20 +225,34 @@ class BaseContext(Generic[F]):
         )
 
 
+def no_filters() -> None:
+    return None
+
+
 def build_context_with_filters(filter_schema: Type[F] | None = None):
     async def _dependency(
             session: SessionDep,
             redis: RedisDep,
             scope: Annotated[Scope, Depends(build_scope)],
             current_user: Annotated[User, Depends(jwt.get_current_user)],
-            filters=Depends(filter_schema) if filter_schema else None,
+            pagination: Annotated[Pagination, Depends(build_pagination)],
+            filters=Depends(filter_schema) if filter_schema else Depends(no_filters),
+            idmp_key: Annotated[str | None, Header(
+                alias="Idempotency-Key",
+                min_length=1,
+                max_length=128,
+                pattern=r"\S",
+            ),
+            ] = None,
     ) -> BaseContext[F]:
         return BaseContext(
             session=session,
             redis=redis,
             scope=scope,
+            pagination=pagination,
             current_user=current_user,
             filters=filters,
+            idmp_key=idmp_key,
         )
 
     return _dependency

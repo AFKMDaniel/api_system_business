@@ -1,5 +1,3 @@
-import json
-
 import pytest
 
 from src.database.database import RedisStageService
@@ -31,12 +29,12 @@ async def test_get_team_transitions_loads_once_and_uses_cache():
     async def loader():
         nonlocal calls
         calls += 1
-        return [{"from_stage_id": 1, "to_stage_id": 2}]
+        return [{"from_stage_id": 1, "to_stage_id": 2, "requires_privilege": False}]
 
     first = await service.get_team_transitions(7, loader)
     second = await service.get_team_transitions(7, loader)
 
-    assert first == second == [{"from_stage_id": 1, "to_stage_id": 2}]
+    assert first == second == [{"from_stage_id": 1, "to_stage_id": 2, "requires_privilege": False}]
     assert calls == 1
 
 
@@ -44,19 +42,25 @@ async def test_get_team_transitions_loads_once_and_uses_cache():
 async def test_invalidate_team_transitions_forces_reload():
     redis = MemoryRedis()
     service = RedisStageService(redis)
-    await redis.set("team:7:stage:transitions:v3", json.dumps([{"from_stage_id": 1, "to_stage_id": 2}]))
+    async def loader():
+        return [{"from_stage_id": 1, "to_stage_id": 2, "requires_privilege": False}]
+
+    await service.get_team_transitions(7, loader)
+    key, = redis.values
     await service.invalidate_team_transitions(7)
-    assert await redis.get("team:7:stage:transitions:v3") is None
+    assert await redis.get(key) is None
+    assert await service.get_team_transitions(7, loader) == await loader()
+    assert await redis.get(key) is not None
 
 
 @pytest.mark.asyncio
 async def test_corrupt_cache_is_reloaded():
     redis = MemoryRedis()
-    await redis.set("team:7:stage:transitions:v3", "invalid json")
+    await redis.set(RedisStageService._team_transitions_key(7), "invalid json")
     service = RedisStageService(redis)
 
     async def loader():
-        return [{"from_stage_id": 1, "to_stage_id": 2}]
+        return [{"from_stage_id": 1, "to_stage_id": 2, "requires_privilege": False}]
 
     assert await service.get_team_transitions(7, loader) == await loader()
 

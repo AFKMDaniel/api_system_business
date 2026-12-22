@@ -1,11 +1,18 @@
 import json
 
-from src.exceptions import exceptions as c_exp
+from pydantic import TypeAdapter, ValidationError
+from redis.exceptions import RedisError
+
+from src.core.context.base_context import Pagination
 from src.database.database import RedisKeys
+from src.exceptions import exceptions as c_exp
 from src.logger.logger import logger
-from src.models.model_tasks import Task, TaskComment
+from src.models.model_tasks import TaskComment
 from src.scheme.schemas_task import CommentCreateSchema, CommentSchema
 from src.scheme.schemas_team import TeamRole
+from src.core.security.idempotency_service import claim
+
+cached_comments = TypeAdapter(list[CommentSchema])
 
 
 class CommentService:
@@ -36,6 +43,7 @@ class CommentService:
             HTTPException: If comment is not found.
         """
 
+        await self.ctx.require_admin_or_team_role_or_executor(team_role={TeamRole.employee, TeamRole.manager})
         comment = await self.repo.get(
             team_id=team_id, task_id=task_id, comment_id=comment_id
         )
@@ -67,41 +75,46 @@ class CommentService:
 
         await self.ctx.require_admin_or_team_role_or_executor(team_role={TeamRole.manager, TeamRole.employee})
 
-        task = await self.repo.validate_task_id(task_id=task_id, team_id=team_id)
-        if task is None:
-            raise c_exp.TaskNotFoundError()
+        await self.validate_task(task_id)
+        page = self.ctx.pagination
+        if page.offset or page.search or page.limit != Pagination.model_fields["limit"].default:
+            return await self.repo.get_comments(
+                task_id=task_id, team_id=team_id, limit=page.limit, offset=page.offset, search=page.search
+            )
 
         key = RedisKeys.TASK_COMMENTS.format(task_id=task_id)
         try:
             cached = await redis.get(key)
-        except c_exp.InvalidReedRedisCacheError as exc:
+        except RedisError as exc:
             logger.warning(f"Redis comment cache read failed for task {task_id}: {exc}")
             cached = None
         if cached:
             logger.debug(f"Cache hit for task comments: task_id={task_id}")
             try:
-                return json.loads(cached)
-            except json.JSONDecodeError:
+                return cached_comments.validate_json(cached)[:page.limit]
+            except ValidationError:
                 logger.warning(f"Invalid cache JSON for key={key}")
-                try:
-                    await redis.delete(key)
-                except c_exp.InvalidationReedRedisCacheError as exc:
-                    logger.warning(
-                        f"Redis comment cache invalidation failed for task {task_id}: {exc}"
-                    )
+                await self._invalidate_comments(task_id)
 
-        comments = await self.repo.get_comments(task_id=task_id, team_id=team_id)
+        comments = await self.repo.get_comments(task_id=task_id, team_id=team_id, limit=page.limit)
 
         data = [CommentSchema.model_validate(c).model_dump(mode="json") for c in comments]
 
         try:
             await redis.set(key, json.dumps(data, ensure_ascii=False), ex=300)
-        except c_exp.InvalidationWriteRedisCacheError as exc:
+        except RedisError as exc:
             logger.warning(f"Redis comment cache write failed for task {task_id}: {exc}")
 
         logger.info(f"Comments loaded from DB: task_id={task_id}, count={len(comments)}")
 
         return data
+
+    async def _invalidate_comments(self, task_id: int) -> None:
+        key = RedisKeys.TASK_COMMENTS.format(task_id=task_id)
+        try:
+            await self.ctx.redis.delete(key)
+        except RedisError as exc:
+            logger.warning(f"Redis comment cache invalidation failed for task {task_id}: {exc}")
 
     async def add_comments(
         self,
@@ -115,31 +128,25 @@ class CommentService:
         """
 
         user_id = self.ctx.current_user.id
-        redis = self.ctx.redis
         task_id = self.ctx.scope.task_id
-        team_id = self.ctx.scope.team_id
 
         logger.debug(f"Adding comment: user_id={user_id}, task_id={task_id}")
 
         await self.ctx.require_admin_or_team_role_or_executor(check_executor=True)
 
-        task = await self.repo.validate_task_id(
-            task_id=task_id, team_id=team_id
-        )
-        if task is None:
-            raise c_exp.TaskNotFoundError()
+        await self.validate_task(task_id)
+        key = self.ctx.idmp_key
+        receipt = await claim(self.ctx.session, key, ("comment", user_id, task_id), data.text)
+        if receipt and receipt.resource_id:
+            comment = await self.repo.get(self.ctx.scope.team_id, task_id, receipt.resource_id)
+            if comment is None:
+                raise c_exp.CommentNotFoundError()
+            return comment
+        new_comment = TaskComment(task_id=task_id, user_id=user_id, text=data.text)
 
-        new_comment = TaskComment(
-            task_id=task_id, user_id=user_id, text=data.text
-        )
+        await self.repo.create(comment=new_comment, receipt=receipt)
 
-        await self.repo.create(comment=new_comment)
-
-        key = RedisKeys.TASK_COMMENTS.format(task_id=task_id)
-        try:
-            await redis.delete(key)
-        except c_exp.InvalidationReedRedisCacheError as exc:
-            logger.warning(f"Redis comment cache invalidation failed for task {task_id}: {exc}")
+        await self._invalidate_comments(task_id)
 
         logger.info(f"Comment created: id={new_comment.id}, task_id={task_id}")
 
@@ -157,28 +164,21 @@ class CommentService:
         """
 
         user_id = self.ctx.current_user.id
-        redis = self.ctx.redis
         team_id = self.ctx.scope.team_id
         task_id = self.ctx.scope.task_id
         comment_id = self.ctx.scope.comment_id
 
         comment = await self.comment_stmt(team_id=team_id, task_id=task_id, comment_id=comment_id)
 
-        if not user_id == comment.user_id:
-            logger.debug(
-                f"Non-owner update attempt: user_id={user_id}, comment_id={comment_id}"
-            )
+        if user_id != comment.user_id:
+            logger.debug(f"Non-owner update attempt: user_id={user_id}, comment_id={comment_id}")
             await self.ctx.require_admin_or_team_role_or_executor()
 
         comment.text = data.text
 
         await self.repo.update(comment=comment)
 
-        key = RedisKeys.TASK_COMMENTS.format(task_id=task_id)
-        try:
-            await redis.delete(key)
-        except c_exp.InvalidationReedRedisCacheError as exc:
-            logger.warning(f"Redis comment cache invalidation failed for task {task_id}: {exc}")
+        await self._invalidate_comments(task_id)
 
         logger.info(f"Comment updated: id={comment_id}")
 
@@ -193,27 +193,20 @@ class CommentService:
         """
 
         user_id = self.ctx.current_user.id
-        redis = self.ctx.redis
         team_id = self.ctx.scope.team_id
         task_id = self.ctx.scope.task_id
         comment_id = self.ctx.scope.comment_id
 
         comment = await self.comment_stmt(team_id=team_id, task_id=task_id, comment_id=comment_id)
 
-        if not user_id == comment.user_id:
-            logger.debug(
-                f"Non-owner delete attempt: user_id={user_id}, comment_id={comment_id}"
-            )
+        if user_id != comment.user_id:
+            logger.debug(f"Non-owner delete attempt: user_id={user_id}, comment_id={comment_id}")
 
             await self.ctx.require_admin_or_team_role_or_executor()
 
         await self.repo.delete(comment=comment)
 
-        key = RedisKeys.TASK_COMMENTS.format(task_id=task_id)
-        try:
-            await redis.delete(key)
-        except c_exp.InvalidationReedRedisCacheError as exc:
-            logger.warning(f"Redis comment cache invalidation failed for task {task_id}: {exc}")
+        await self._invalidate_comments(task_id)
         logger.info(f"Comment deleted: id={comment_id}")
 
         return {"detail": "Comment deleted"}

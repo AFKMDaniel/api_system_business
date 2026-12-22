@@ -1,9 +1,12 @@
-from sqlalchemy import func, select, update, delete, case, or_
-from datetime import datetime, UTC
+from datetime import UTC, datetime
 
-from src.models.model_tasks import Task, TeamTaskStage, TeamStageTransition
-from src.models.model_team import Team, TeamConfig
+from sqlalchemy import case, delete, func, or_, select, update
+from sqlalchemy.orm import aliased
+
 from src.database.database import SessionDep
+from src.models.model_tasks import Task, TeamStageTransition, TeamTaskStage
+from src.models.model_team import Team, TeamConfig
+from src.scheme.schemas_task_stage import StageType
 
 
 class StageRepository:
@@ -23,21 +26,21 @@ class StageRepository:
         )
         return result.scalar_one_or_none()
 
-    async def move_middle(self, team_id: int, stage_id: int, old: int, new: int):
-        if old != new:
-            await self.session.execute(
-                update(TeamTaskStage).where(
-                    TeamTaskStage.team_id == team_id,
-                    TeamTaskStage.deleted_at.is_(None),
-                    TeamTaskStage.position.between(min(old, new), max(old, new)),
-                ).values(position=case(
-                    (TeamTaskStage.id == stage_id, new),
-                    else_=TeamTaskStage.position + (1 if new < old else -1),
-                )).execution_options(synchronize_session="fetch")
+    async def replace_order(self, team_id: int, current: list[int], desired: list[int]):
+        # A rule belongs to a pair of positions. Move both endpoints atomically.
+        remap = {old: new for old, new in zip(current, desired, strict=True) if old != new}
+        positions = {key: i for i, key in enumerate(desired) if key in remap}
+        edge = TeamStageTransition
+        await self.session.execute(
+            update(edge)
+            .where(edge.team_id == team_id,
+                   or_(edge.from_stage_id.in_(remap), edge.to_stage_id.in_(remap)))
+            .values(
+                from_stage_id=case(remap, value=edge.from_stage_id, else_=edge.from_stage_id),
+                to_stage_id=case(remap, value=edge.to_stage_id, else_=edge.to_stage_id),
             )
-        await self.session.commit()
-
-    async def replace_order(self, team_id: int, positions: dict[int, int]):
+            .execution_options(synchronize_session=False)
+        )
         await self.session.execute(
             update(TeamTaskStage)
             .where(
@@ -48,19 +51,23 @@ class StageRepository:
             .values(position=case(positions, value=TeamTaskStage.id))
             .execution_options(synchronize_session="fetch")
         )
-        stages = (await self.get(team_id)).scalars().all()
+        stages = await self.get(team_id, refresh=True)
         await self.session.commit()
         return stages
 
-    async def get(self, team_id: int):
-        result = await self.session.execute(
-            select(TeamTaskStage)
-            .where(
-                TeamTaskStage.team_id == team_id,
-                TeamTaskStage.deleted_at.is_(None))
-            .order_by(TeamTaskStage.position.asc())
+    async def get(self, team_id: int, limit=None, offset=0, search=None, stage_type=None, *, refresh=False):
+        stmt = select(TeamTaskStage).where(
+            TeamTaskStage.team_id == team_id, TeamTaskStage.deleted_at.is_(None)
         )
-        return result.scalars().all()
+        if refresh:
+            stmt = stmt.execution_options(populate_existing=True)
+        if search:
+            stmt = stmt.where(TeamTaskStage.name.icontains(search, autoescape=True))
+        if stage_type:
+            stmt = stmt.where(TeamTaskStage.stage_type == stage_type)
+        stmt = stmt.order_by(TeamTaskStage.position, TeamTaskStage.id).limit(limit).offset(offset)
+        result = await self.session.scalars(stmt)
+        return result.all()
 
     async def get_stage_id(
         self, team_id: int, stage_id: int
@@ -112,8 +119,24 @@ class StageRepository:
         )
         await self.session.commit()
 
-    async def create(self, stage: TeamTaskStage):
+    async def create(self, stage: TeamTaskStage, receipt, previous_id: int, next_id: int):
         self.session.add(stage)
+        await self.session.flush()
+        # Split an existing forward rule without relaxing its permission.
+        edge = await self.session.scalar(select(TeamStageTransition).where(
+            TeamStageTransition.team_id == stage.team_id,
+            TeamStageTransition.from_stage_id == previous_id,
+            TeamStageTransition.to_stage_id == next_id,
+            TeamStageTransition.deleted_at.is_(None),
+        ))
+        if edge is not None:
+            edge.to_stage_id = stage.id
+            self.session.add(TeamStageTransition(
+                team_id=stage.team_id, from_stage_id=stage.id, to_stage_id=next_id,
+                requires_privilege=edge.requires_privilege,
+            ))
+        if receipt is not None:
+            receipt.resource_id = stage.id
         await self.session.commit()
         await self.session.refresh(stage)
         return stage
@@ -157,17 +180,32 @@ class StageRepository:
             )
         )
 
-    async def get_list_transitions(self, team_id: int):
-        result = await self.session.execute(
-            select(TeamStageTransition)
-            .where(TeamStageTransition.team_id == team_id)
-            .order_by(
-                TeamStageTransition.from_stage_id,
-                TeamStageTransition.to_stage_id,
-            )
+    async def transition_page(self, team_id, privileged, limit=None, offset=0, search=None, source=None, target=None):
+        edge = TeamStageTransition
+        start, end = aliased(TeamTaskStage), aliased(TeamTaskStage)
+        restricted = or_(
+            edge.requires_privilege, start.stage_type == StageType.END, end.stage_type == StageType.END
         )
+        stmt = (
+            select(edge.from_stage_id, edge.to_stage_id, restricted.label("requires_privilege"))
+            .join_from(edge, start, edge.from_stage.of_type(start))
+            .join_from(edge, end, edge.to_stage.of_type(end))
+            .where(edge.team_id == team_id, edge.deleted_at.is_(None),
+                   start.deleted_at.is_(None), end.deleted_at.is_(None))
+        )
+        if not privileged:
+            stmt = stmt.where(~restricted)
+        if source is not None:
+            stmt = stmt.where(edge.from_stage_id == source)
+        if target is not None:
+            stmt = stmt.where(edge.to_stage_id == target)
+        if search:
+            stmt = stmt.where(start.name.icontains(search, autoescape=True) | end.name.icontains(search, autoescape=True))
+        stmt = stmt.order_by(start.position, end.position).limit(limit).offset(offset)
+        return (await self.session.execute(stmt)).mappings().all()
 
-        return result
+    async def get_list_transitions(self, team_id: int):
+        return await self.transition_page(team_id, privileged=True)
 
     async def get_transitions(
         self,  team_id: int, normalized: list[tuple[int, int, bool]]

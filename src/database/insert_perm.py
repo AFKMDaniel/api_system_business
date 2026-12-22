@@ -1,15 +1,14 @@
-from sqlalchemy import select
+from sqlalchemy import text, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 import src.models.model_user as md
-from src.core.security.hash_password import hash_password
 from src.database.config import settings
 
 
 def get_roles_data():
     return [
         {"id": 1, "name": "admin"},
-        {"id": 2, "name": settings.app.base_user_role_name},
+        {"id": settings.app.default_role_id, "name": settings.app.base_user_role_name},
     ]
 
 
@@ -25,57 +24,31 @@ role_permissions_data = [
     {"role_id": 1, "permission_id": 1},  # admin.panel.access
     {"role_id": 1, "permission_id": 2},  # user.create
     # user → 2 permissions
-    {"role_id": 2, "permission_id": 3},  # user.view
-    {"role_id": 2, "permission_id": 4},  # profile.edit
+    {"role_id": settings.app.default_role_id, "permission_id": 3},  # user.view
+    {"role_id": settings.app.default_role_id, "permission_id": 4},  # profile.edit
 ]
 
 
-def get_users_data():
-    return [
-        {
-            "email": "admin@test.com",
-            "hashed_password": hash_password("admin123"),
-            "is_active": True,
-        },
-        {
-            "email": "user@test.com",
-            "hashed_password": hash_password("user123"),
-            "is_active": True,
-        },
-    ]
-
-
-async def insert_rbac_data(conn, *, include_demo_users: bool = False):
-    """Create RBAC reference data; optionally add fixed test/demo accounts."""
+async def insert_rbac_data(conn):
     await conn.execute(
         pg_insert(md.Role).values(get_roles_data()).on_conflict_do_nothing()
     )
     await conn.execute(
         pg_insert(md.Permission).values(permissions_data).on_conflict_do_nothing()
     )
+    for model, records in ((md.Role, get_roles_data()), (md.Permission, permissions_data)):
+        expected = {item["id"]: item["name"] for item in records}
+        rows = await conn.execute(select(model.id, model.name).where(model.id.in_(expected)))
+        if dict(rows.all()) != expected:
+            raise RuntimeError(f"Existing {model.__tablename__} conflict with RBAC seed ids")
+
     await conn.execute(
         pg_insert(md.role_permissions).values(role_permissions_data).on_conflict_do_nothing()
     )
 
-    if include_demo_users:
-        demo_users = get_users_data()
-        await conn.execute(
-            pg_insert(md.User).values(demo_users).on_conflict_do_nothing()
-        )
-        result = await conn.execute(
-            select(md.User.id, md.User.email).where(
-                md.User.email.in_([item["email"] for item in demo_users])
-            )
-        )
-        role_by_email = {
-            "admin@test.com": 1,
-            "user@test.com": 2,
-        }
-        assignments = [
-            {"user_id": row.id, "role_id": role_by_email[row.email]}
-            for row in result
-        ]
-        if assignments:
-            await conn.execute(
-                pg_insert(md.user_roles).values(assignments).on_conflict_do_nothing()
-            )
+    # Fixed RBAC ids bypass PostgreSQL sequence defaults on the first install.
+    for table in ("roles", "permissions"):
+        await conn.execute(text(
+            f"SELECT setval(pg_get_serial_sequence('{table}', 'id'), "
+            f"GREATEST((SELECT max(id) FROM {table}), (SELECT last_value FROM {table}_id_seq)))"
+        ))

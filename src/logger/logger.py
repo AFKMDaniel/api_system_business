@@ -1,4 +1,7 @@
 import logging
+import json
+from datetime import datetime, UTC
+from opentelemetry import trace
 import os
 from logging.handlers import TimedRotatingFileHandler
 
@@ -7,6 +10,28 @@ from src.database.config import settings
 LOG_DIR = "logs"
 os.makedirs(LOG_DIR, exist_ok=True)
 LOG_LEVEL = settings.app.log_level
+
+debug_logger_text = logging.Formatter(
+    fmt="%(asctime)s | %(levelname)s | %(name)s | "
+        "%(module)s:%(lineno)d | %(funcName)s | %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+
+
+class JsonFormatter(logging.Formatter):
+    def format(self, record):
+        data = {
+            "time": datetime.fromtimestamp(record.created, UTC).isoformat(),
+            "level": record.levelname, "module": record.module,
+            "message": record.getMessage(),
+            "trace_id": format(trace.get_current_span().get_span_context().trace_id, "032x"),
+        }
+        for field in ("method", "route", "status", "ms"):
+            if hasattr(record, field):
+                data[field] = getattr(record, field)
+        if record.exc_info:
+            data["error"] = record.exc_info[0].__name__
+        return json.dumps(data, ensure_ascii=False)
 
 
 def setup_logger(name: str = "app") -> logging.Logger:
@@ -36,11 +61,7 @@ def setup_logger(name: str = "app") -> logging.Logger:
 
     logger.setLevel(getattr(logging, LOG_LEVEL, logging.INFO))
 
-    formatter = logging.Formatter(
-        fmt="%(asctime)s | %(levelname)s | %(name)s | "
-        "%(module)s:%(lineno)d | %(funcName)s | %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-    )
+    formatter = JsonFormatter()
 
     file_handler = TimedRotatingFileHandler(
         filename=os.path.join(LOG_DIR, "app.log"),

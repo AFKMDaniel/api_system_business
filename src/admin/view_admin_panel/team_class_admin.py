@@ -4,8 +4,14 @@ from sqladmin.filters import ForeignKeyFilter
 from wtforms import BooleanField
 from wtforms.widgets import CheckboxInput
 
+from src.core.context.base_context import BaseContext, Scope
+from src.database.database import redis_client
 from src.models.model_team import Team, TeamConfig, TeamMember
 from src.models.model_user import User
+from src.repositories.team_repository import TeamRepository
+from src.scheme.schemas_admin import AdminTeamCrateSchema
+from src.scheme.schemas_team import UpdateTeamMemberRoleSchema
+from src.services.team_service import TeamService
 
 
 class TeamAdmin(ModelView, model=Team):
@@ -24,11 +30,30 @@ class TeamAdmin(ModelView, model=Team):
         Team.invite_code,
     ]
 
+    async def insert_model(self, request, data):
+        async with self.session_maker() as session:
+            ctx = BaseContext(request.state.current_user, session, redis_client)
+            return await TeamService(TeamRepository(session), ctx).create_team(
+                AdminTeamCrateSchema.model_validate(data)
+            )
+
 
 class TeamMemberAdmin(ModelView, model=TeamMember):
     can_delete = False
     name = "Team Member"
     name_plural = "Team Members"
+
+    async def update_model(self, request, pk, data):
+        async with self.session_maker() as session:
+            repo = TeamRepository(session)
+            member = await repo.member_by_id(int(pk))
+            if member is None:
+                raise ValueError("Membership no longer exists")
+            scope = Scope(team_id=member.team_id, user_id=member.user_id)
+            ctx = BaseContext(request.state.current_user, session, redis_client, scope)
+            return await TeamService(repo, ctx).update_member_role(
+                UpdateTeamMemberRoleSchema(role=data["role"])
+            )
 
     column_list = [
         TeamMember.id,

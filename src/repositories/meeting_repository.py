@@ -1,12 +1,11 @@
-from datetime import datetime, date
+from datetime import date, datetime
 
-from sqlalchemy import select, exists, and_, delete
-
-from src.models.model_team import TeamMember
+from sqlalchemy import and_, delete, exists, select
 from sqlalchemy.orm import selectinload
 
 from src.database.database import SessionDep
-from src.models.model_meeting import Meeting, MeetingParticipant
+from src.models.model_meeting import Meeting, MeetingCreation, MeetingParticipant
+from src.models.model_team import TeamMember
 from src.models.model_user import User
 
 
@@ -81,9 +80,10 @@ class MeetingRepository:
             participant_user_id: int | None = None,
             start_dt: date | None = None,
             end_dt: date | None = None,
+            *, limit: int | None = None, offset: int = 0, search: str | None = None,
     ):
         stmt = (
-            select(Meeting).where(Meeting.team_id == team_id).order_by(Meeting.start_time)
+            select(Meeting).where(Meeting.team_id == team_id).order_by(Meeting.start_time, Meeting.id)
         )
         if start_dt is not None and end_dt is not None:
             stmt = stmt.where(
@@ -95,13 +95,23 @@ class MeetingRepository:
                 Meeting.participants.any(MeetingParticipant.user_id == participant_user_id)
             )
 
-        result = await self.session.execute(stmt)
-
+        if search:
+            stmt = stmt.where(Meeting.title.icontains(search, autoescape=True))
+        result = await self.session.execute(stmt.limit(limit).offset(offset))
         return result.scalars().all()
 
-    async def create(self, meeting: Meeting, participants_set: set[int]):
+    async def check_creation_meet(self, team_id, author_id, key):
+        return await self.session.get(MeetingCreation, (team_id, author_id, key))
+
+    async def create(self, meeting: Meeting, participants_set: set[int], *, key=None, fingerprint=None):
         self.session.add(meeting)
         await self.session.flush()
+
+        if key:
+            self.session.add(MeetingCreation(
+                team_id=meeting.team_id, author_id=meeting.creator_id, key=key,
+                fingerprint=fingerprint, meeting_id=meeting.id,
+            ))
 
         for user_id in participants_set:
             self.session.add(MeetingParticipant(meeting_id=meeting.id, user_id=user_id))

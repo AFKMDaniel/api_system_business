@@ -3,8 +3,11 @@ from typing import Annotated
 from fastapi import APIRouter, Depends
 
 from src.repositories.team_repository import TeamRepository
+from src.repositories.activity_repository import ActivityRepository
 from src.repositories.user_repository import UserRepository
+from src.scheme.schemas_task import ActivityRead, WorkloadRead, WorkloadData
 from src.services.user_service import UserService
+from src.services.activity_service import ActivityService
 from src.services.team_service import TeamService
 from src.scheme.schemas_team import (
     AddTeamMemberSchema,
@@ -16,7 +19,7 @@ from src.core.context.base_context import BaseContext, build_context_with_filter
 
 
 route_team = APIRouter(
-    prefix="/api/teams",
+    prefix="/teams",
     tags=["Teams"],
 )
 
@@ -42,13 +45,50 @@ async def get_member_team(
     serv_fact = build_service(repository_cls=TeamRepository, service_cls=TeamService,
                               session=ctx.session, ctx=ctx)
 
-    result = await serv_fact.get_members_team()
-    return result
+    return await serv_fact.get_members_team()
 
 
-@route_team.post(
-    "/{team_id}/members", status_code=201, response_model=TeamMemberResponseSchema
-)
+@route_team.get("/{team_id}/audit", response_model=list[ActivityRead])
+async def audit_team(
+    ctx: Annotated[BaseContext, Depends(build_context_with_filters())],
+    author_id: int | None = None,
+):
+    serv_fact = build_service(repository_cls=ActivityRepository, service_cls=ActivityService,
+                              session=ctx.session, ctx=ctx)
+    return await serv_fact.audit(author_id=author_id)
+
+
+@route_team.get("/{team_id}/notifications", response_model=list[ActivityRead])
+async def notifications_team(
+    ctx: Annotated[BaseContext, Depends(build_context_with_filters())],
+    author_id: int | None = None,
+):
+    serv_fact = build_service(repository_cls=ActivityRepository, service_cls=ActivityService,
+                              session=ctx.session, ctx=ctx)
+    return await serv_fact.notifications(author_id=author_id)
+
+
+@route_team.get("/tasks/{task_id}/history", response_model=list[ActivityRead])
+async def history_task_team(
+    ctx: Annotated[BaseContext,Depends(build_context_with_filters())],
+    author_id: int | None = None,
+):
+    serv_fact = build_service(repository_cls=ActivityRepository, service_cls=ActivityService,
+                              session=ctx.session, ctx=ctx)
+    return await serv_fact.history(author_id=author_id)
+
+
+@route_team.get("/reports/workload", response_model=list[WorkloadRead])
+async def workload(
+    ctx: Annotated[BaseContext, Depends(build_context_with_filters())],
+    data: WorkloadData
+):
+    serv_fact = build_service(repository_cls=ActivityRepository, service_cls=ActivityService,
+                              session=ctx.session, ctx=ctx)
+    return await serv_fact.workload(data=data)
+
+
+@route_team.post("/{team_id}/members", status_code=201, response_model=TeamMemberResponseSchema)
 async def add_member_team(
         ctx: Annotated[BaseContext, Depends(build_context_with_filters())],
         data: AddTeamMemberSchema,

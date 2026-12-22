@@ -114,3 +114,12 @@ class MeetingParticipant(Base):
     def __repr__(self):
         return f"User email{self.user.email} -> Meeting - {self.meeting.title}"
 
+
+class MeetingCreation(Base):
+    __tablename__ = "meeting_creation_keys"
+
+    team_id: Mapped[int] = mapped_column(primary_key=True)
+    author_id: Mapped[int] = mapped_column(primary_key=True)
+    key: Mapped[str] = mapped_column(String(128), primary_key=True)
+    fingerprint: Mapped[str] = mapped_column(String(64))
+    meeting_id: Mapped[int] = mapped_column(ForeignKey("meetings.id", ondelete="CASCADE"))

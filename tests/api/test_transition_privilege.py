@@ -36,4 +36,4 @@ async def test_employee_transition_policy(
         f"{base}/tasks/update-task/{task.json()['id']}/status",
         json={'stage_id': stages[-1]['id'], 'grade': 5},
     )
-    assert response.status_code == 422, response.text
+    assert response.status_code == 403, response.text

@@ -6,11 +6,12 @@ from datetime import date, datetime, UTC
 
 from fastapi import Depends
 from redis.asyncio import Redis
+from redis.asyncio.retry import Retry
+from redis.backoff import NoBackoff
 from redis.exceptions import RedisError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from src.database.config import settings
-from src.exceptions import exceptions as c_exp
 from src.logger.logger import logger
 
 DATABASE_URL: str = str(settings.db.url)
@@ -54,8 +55,9 @@ redis_client = Redis(
     host=settings.redis.url,
     port=settings.redis.port,
     decode_responses=True,
-    socket_connect_timeout=2,
-    socket_timeout=2,
+    retry=Retry(NoBackoff(), 0),
+    socket_connect_timeout=settings.redis.timeout,
+    socket_timeout=settings.redis.timeout,
 )
 
 
@@ -110,9 +112,9 @@ class RedisKeys(str, Enum):
 
 
 class RedisStageService:
-    """Manage stage transition cache and stage-change history."""
+    """Cache transition rules. Stage history lives in PostgreSQL."""
 
-    CACHE_TTL = 3600
+    CACHE_TTL = settings.redis.stage_ttl
 
     def __init__(self, redis: Redis):
         self.redis = redis
@@ -170,7 +172,10 @@ class RedisStageService:
         if cached is not None:
             try:
                 decoded = json.loads(cached)
-                if isinstance(decoded, list):
+                if isinstance(decoded, list) and all(
+                    isinstance(row, dict) and {"from_stage_id", "to_stage_id", "requires_privilege"} <= row.keys()
+                    for row in decoded
+                ):
                     return decoded
             except (ValueError, TypeError) as exc:
                 logger.warning(f"Invalid Redis JSON for key {key}: {exc}")
@@ -187,7 +192,7 @@ class RedisStageService:
                 ),
                 ex=self.CACHE_TTL,
             )
-        except RedisError as exc:
+        except RedisError:
             logger.warning(f"Redis write failed for key {key}")
 
         return data

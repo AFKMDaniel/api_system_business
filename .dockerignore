@@ -5,3 +5,9 @@
 **/.test.env
 .pytest_cache
 htmlcov
+
+.env
+.test.env
+**/logs
+.ruff_cache
+docs

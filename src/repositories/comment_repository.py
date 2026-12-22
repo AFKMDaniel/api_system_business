@@ -1,4 +1,5 @@
 from sqlalchemy import select
+from sqlalchemy.orm import raiseload
 
 from src.database.database import SessionDep
 from src.models.model_tasks import Task, TaskComment
@@ -9,19 +10,16 @@ class CommentRepository:
         self.session = session
 
     async def validate_task_id(self, task_id: int, team_id: int | None = None):
-        stmt = select(Task).where(
-            Task.id == task_id, Task.deleted_at.is_(None)
-        )
+        stmt = select(Task.id).where(Task.id == task_id, Task.deleted_at.is_(None))
         if team_id is not None:
             stmt = stmt.where(Task.team_id == team_id)
         return await self.session.scalar(stmt)
 
-    async def get(
-        self, team_id: int, task_id: int, comment_id: int
-    ):
+    async def get(self, team_id: int, task_id: int, comment_id: int):
 
         stmt = (
             select(TaskComment)
+            .options(raiseload("*"))
             .join(Task, TaskComment.task_id == Task.id)
             .where(
                 TaskComment.id == comment_id,
@@ -33,18 +31,26 @@ class CommentRepository:
 
         return await self.session.scalar(stmt)
 
-    async def get_comments(self, task_id: int, team_id: int):
-        result = await self.session.execute(
+    async def get_comments(self, task_id: int, team_id: int, limit=None, offset=0, search=None):
+        stmt = (
             select(TaskComment)
+            .options(raiseload("*"))
             .join(Task, TaskComment.task_id == Task.id)
-            .where(TaskComment.task_id == task_id,
-                   Task.team_id == team_id)
-            .order_by(TaskComment.created_at.asc())
+            .where(TaskComment.task_id == task_id, Task.team_id == team_id, Task.deleted_at.is_(None))
+            .order_by(TaskComment.created_at, TaskComment.id)
+            .limit(limit)
+            .offset(offset)
         )
+        if search:
+            stmt = stmt.where(TaskComment.text.icontains(search, autoescape=True))
+        result = await self.session.execute(stmt)
         return result.scalars().all()
 
-    async def create(self, comment: TaskComment):
+    async def create(self, comment: TaskComment, receipt=None):
         self.session.add(comment)
+        if receipt is not None:
+            await self.session.flush()
+            receipt.resource_id = comment.id
         await self.session.commit()
         await self.session.refresh(comment)
 

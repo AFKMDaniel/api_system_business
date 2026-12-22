@@ -1,14 +1,31 @@
-from sqlalchemy import and_, exists, or_, select
+from sqlalchemy import and_, delete, exists, or_, select
 
-from src.logger.logger import logger
+from sqlalchemy.orm import contains_eager, raiseload
+
+from src.models.model_team import Team, TeamMember
 from src.database.database import SessionDep
-from src.models.model_user import User, Role
+from src.logger.logger import logger
+from src.models.model_jwt import RefreshToken
 from src.models.model_tasks import Task
+from src.models.model_user import Role, User
 
 
 class UserRepository:
     def __init__(self, session: SessionDep):
         self.session = session
+
+    async def memberships(self, user_id: int, page):
+        stmt = (
+            select(TeamMember)
+            .join(TeamMember.team)
+            .options(raiseload("*"), contains_eager(TeamMember.team).load_only(Team.id, Team.name))
+            .where(TeamMember.user_id == user_id)
+            .order_by(TeamMember.id)
+            .limit(page.limit).offset(page.offset)
+        )
+        if page.search:
+            stmt = stmt.where(Team.name.icontains(page.search, autoescape=True))
+        return (await self.session.scalars(stmt)).all()
 
     async def has_user_tasks(self, user_id: int) -> bool:
         stmt = select(
@@ -25,7 +42,6 @@ class UserRepository:
         )
 
         return bool(await self.session.scalar(stmt))
-
 
     async def get(self, user_id: int) -> User | None:
         return await self.session.get(User, user_id)
@@ -46,6 +62,9 @@ class UserRepository:
         await self.session.refresh(user)
         logger.debug(f"New user created with ID: {user.id}")
         return user
+
+    async def revoke_sessions(self, user_id: int):
+        await self.session.execute(delete(RefreshToken).where(RefreshToken.user_id == user_id))
 
     async def update(self, user: User) -> User:
         await self.session.commit()
