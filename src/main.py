@@ -48,10 +48,6 @@ async def lifespan(app: FastAPI):
     Yields:
         None: Allows FastAPI to run while the lifespan context is active.
     """
-    if settings.app.debug_mode_drop_base:
-        raise RuntimeError(
-            "Automatic database reset is disabled"
-        )
 
     try:
         await redis_client.ping()

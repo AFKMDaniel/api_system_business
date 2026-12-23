@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 from hashlib import sha256
 
-from src.database.team_config import WORKFLOW_NOTES, DEFAULT_FLAGS
+from src.database.team_config import WORKFLOW_NOTES, RETURN_REASON_REQUIRED, DEFAULT_FLAGS
 from src.exceptions import exceptions as c_exp
 from src.logger.logger import logger
 from src.models.model_tasks import Task, TeamTaskStage
@@ -67,7 +67,7 @@ class TaskService:
     async def resolve_config(self, team_id: int, *, lock=False) -> TeamConfigRead:
         server = DEFAULT_FLAGS.copy()
         local = {}
-        for scope, name, enabled in await self.repo.read_flags(team_id, lock=lock):
+        for scope, name, enabled in await self.repo.read_flags_task(team_id, lock=lock):
             target = server if scope is None else local
             target[name] = enabled
         flags = sorted(name for name, enabled in server.items() if enabled and local.get(name, True))
@@ -83,7 +83,11 @@ class TaskService:
             if return_reason is not None or latest_comment is not None:
                 raise c_exp.WorkflowNotesDisabledError()
             return
-        if returning and return_reason is None:
+        if (
+                returning
+                and RETURN_REASON_REQUIRED in config.flags
+                and return_reason is None
+        ):
             raise c_exp.TaskStatusError("Return reason is required")
         if not returning and return_reason is not None:
             raise c_exp.TaskStatusError("Return reason is only allowed on a return")

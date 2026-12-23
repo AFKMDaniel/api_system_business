@@ -1,6 +1,6 @@
 from datetime import UTC, date, datetime
 
-from sqlalchemy import and_, column, exists, func, select, table
+from sqlalchemy import and_, column, exists, func, select, table, or_
 from sqlalchemy.orm import joinedload, raiseload
 
 from src.database.database import SessionDep
@@ -12,7 +12,7 @@ from src.models.model_tasks import (
     TeamStageTransition,
     TeamTaskStage,
 )
-from src.models.model_team import Team, TeamMember
+from src.models.model_team import Team, TeamMember, TeamConfig
 
 
 class TaskRepository:
@@ -210,3 +210,14 @@ class TaskRepository:
     def remember_creation(self, task, author_id, key, fingerprint):
         self.session.add(TaskCreation(team_id=task.team_id, author_id=author_id, key=key,
                                       fingerprint=fingerprint, task_id=task.id))
+
+    async def read_flags_task(self, team_id: int, *, lock=False):
+        stmt = (
+            select(TeamConfig.team_id, TeamConfig.name, TeamConfig.enabled)
+            .where(or_(TeamConfig.team_id.is_(None), TeamConfig.team_id == team_id))
+            .order_by(TeamConfig.id)
+        )
+        if lock:
+            stmt = stmt.with_for_update(read=True)
+        result = await self.session.execute(stmt)
+        return result.all()

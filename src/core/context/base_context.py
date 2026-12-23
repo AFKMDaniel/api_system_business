@@ -50,9 +50,12 @@ def build_scope(
 
 
 def build_pagination(
-        search: int | None = None,
-        limit: int | None = 20,
-        offset: int | None = None,
+        search: Annotated[
+            str | None,
+            Query(min_length=1, max_length=120),
+        ] = None,
+        limit: Annotated[int, Query(ge=1, le=200)] = 20,
+        offset: Annotated[int, Query(ge=0)] = 0,
 ) -> Pagination:
     return Pagination(
         search=search,

@@ -7,7 +7,7 @@ from dotenv import dotenv_values
 from src.main import app
 from src.scheme.schemas_task_stage import TransitionReplaceRequest
 from tests.api.workflow_helpers import new_task, ok
-from tools.local_env import generate
+from tools import generate
 
 
 def test_compose_env_generation(tmp_path):

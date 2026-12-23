@@ -6,7 +6,12 @@ from sqlalchemy.dialects.postgresql import insert
 from src.models.model_team import Team, TeamConfig
 
 WORKFLOW_NOTES = "task.workflow_notes"
-DEFAULT_FLAGS = {WORKFLOW_NOTES: True}
+RETURN_REASON_REQUIRED = "task.return_reason_required"
+
+DEFAULT_FLAGS = {
+    WORKFLOW_NOTES: True,
+    RETURN_REASON_REQUIRED: False,
+}
 
 
 async def seed_team_config(connection):

@@ -5,9 +5,10 @@ from pathlib import Path
 
 
 def generate(root: Path) -> None:
-    template = (root / ".env.example").read_text(encoding="utf-8")
+    template = (root / "src" / ".env.example").read_text(encoding="utf-8")
     fields = {
         "APP_CONFIG__JWT__SECRET_KEY": secrets.token_hex(32),
+        "DEMO_PASSWORD": secrets.token_hex(20) + "Aa1!",
         "POSTGRES_PASSWORD": secrets.token_hex(32),
         "GRAFANA_PASSWORD": secrets.token_hex(32),
         "PGADMIN_PASSWORD": secrets.token_hex(32),

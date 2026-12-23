@@ -51,6 +51,8 @@ services:
     build: .
     environment:
       <<: *app-config
+      BOOTSTRAP_DEMO_USERS: ${BOOTSTRAP_DEMO_USERS:-false}
+      DEMO_PASSWORD: ${DEMO_PASSWORD:-}
       BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:-}
       BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}
     command: ["sh", "-ec", "alembic upgrade head && python -m src.database.init_db"]
