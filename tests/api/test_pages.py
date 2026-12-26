@@ -46,6 +46,41 @@ async def test_transition_visibility_before_limit(workflow):
             assert links["transitions"][0]["requires_privilege"] is True
 
 
+async def test_workflow_editor_gets_complete_configuration(workflow):
+    w = workflow
+    path = w.base + "/stage"
+    for i in range(16):
+        ok(await w.client.post(path + "/create-stage", headers=w.manager,
+                               json={"name": f"Step {i}"}), 201)
+
+    board = ok(await w.client.get(path + "/board", headers=w.manager))
+    assert len(board["stages"]) == 21
+    ids = [s["id"] for s in board["stages"]]
+    stages = ok(await w.client.get(path, headers=w.manager))["stages"]
+    assert stages == board["stages"]
+    assert ok(await w.client.get(path + "?limit=20", headers=w.manager))["stages"] == stages[:20]
+
+    pairs = list(zip(ids, ids[1:])) + list(zip(ids[1:], ids)) + [(ids[0], ids[2])]
+    transitions = [dict(from_stage_id=a, to_stage_id=b, requires_privilege=False) for a, b in pairs]
+    url = path + "/transitions"
+    saved = ok(await w.client.put(url, headers=w.manager, json={"transitions": transitions}))
+    listed = ok(await w.client.get(url, headers=w.manager))
+    assert len(listed["transitions"]) == 41
+    assert listed == saved
+    assert ok(await w.client.get(url + "?limit=20", headers=w.manager))["transitions"] == listed["transitions"][:20]
+    assert ok(await w.client.put(url, headers=w.manager, json={"transitions": listed["transitions"]})) == saved
+
+    incomplete = [edge for edge in listed["transitions"]
+                  if (edge["from_stage_id"], edge["to_stage_id"]) != (ids[-2], ids[-1])]
+    response = await w.client.put(url, headers=w.manager, json={"transitions": incomplete})
+    assert response.status_code == 422
+    assert response.json()["detail"] == f"Missing primary transition {ids[-2]} -> {ids[-1]} (positions 19 -> 20)"
+    assert ok(await w.client.get(url, headers=w.manager)) == saved
+
+    for endpoint in (path, url):
+        assert (await w.client.get(endpoint + "?limit=201", headers=w.manager)).status_code == 422
+
+
 async def test_calendar_combined_page(workflow):
     w = workflow
     task = await new_task(w)

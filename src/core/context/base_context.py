@@ -64,6 +64,23 @@ def build_pagination(
     )
 
 
+def build_task_pagination(
+        limit: Annotated[int, Query(ge=1, le=200)] = 10,
+        search: Annotated[str | None, Query(min_length=1, max_length=120)] = None,
+) -> Pagination:
+    return Pagination(limit=limit, search=search)
+
+
+def build_stage_pagination(
+        search: Annotated[str | None, Query(min_length=1, max_length=120)] = None,
+        limit: Annotated[int | None, Query(ge=1, le=200)] = None,
+        offset: Annotated[int, Query(ge=0)] = 0,
+) -> Pagination:
+    # Workflow editors replace entire configurations, so an implicit page
+    # would silently omit stages or transitions from the replacement payload.
+    return Pagination(search=search, limit=limit, offset=offset)
+
+
 class BaseFilters(BaseModel):
     pass
 
@@ -232,13 +249,13 @@ def no_filters() -> None:
     return None
 
 
-def build_context_with_filters(filter_schema: Type[F] | None = None):
+def build_context_with_filters(filter_schema: Type[F] | None = None, *, pagination_dependency=build_pagination):
     async def _dependency(
             session: SessionDep,
             redis: RedisDep,
             scope: Annotated[Scope, Depends(build_scope)],
             current_user: Annotated[User, Depends(jwt.get_current_user)],
-            pagination: Annotated[Pagination, Depends(build_pagination)],
+            pagination: Annotated[Pagination, Depends(pagination_dependency)],
             filters=Depends(filter_schema) if filter_schema else Depends(no_filters),
             idmp_key: Annotated[str | None, Header(
                 alias="Idempotency-Key",

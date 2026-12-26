@@ -1,5 +1,3 @@
-from collections import Counter
-
 from sqlalchemy import text
 
 from tests.api.workflow_helpers import new_task, ok, stage
@@ -10,9 +8,9 @@ async def test_default_board_filters_and_ties(workflow, database):
     _, engine = database
     async with engine.begin() as conn:
         await conn.execute(text("""
-            INSERT INTO tasks(team_id,stage_id,title,description,deadline,deleted_at)
+            INSERT INTO tasks(team_id,stage_id,title,description,deadline,deleted_at,relative_position)
             SELECT s.team_id,s.id,'Card '||n,'test',now(),
-                   CASE WHEN n=16 THEN now() END
+                   CASE WHEN n=16 THEN now() END, n / 2
             FROM team_task_stages s CROSS JOIN generate_series(1,16) n
             WHERE s.position < 3 OR (s.position=3 AND n<=3)
             ORDER BY s.id,n
@@ -22,18 +20,25 @@ async def test_default_board_filters_and_ties(workflow, database):
     async def get(**params):
         return ok(await w.client.get(url, params=params, headers=w.employee))
 
-    rows = await get()
-    assert {row["team_id"] for row in rows} == {w.ids.team}
-    assert Counter(row["stage"]["position"] for row in rows) == {0: 10, 1: 10, 2: 10, 3: 3}
-    stage_id = w.stages[1]["id"]
-    page = await get(stage_id=stage_id, limit=4, offset=10)
-    assert {row["stage"]["id"] for row in page} == {stage_id}
-    assert [row["title"] for row in page] == ["Card 5", "Card 4", "Card 3", "Card 2"]
-    assert await get(stage_id=stage_id, offset=15) == []
-    assert len(await get(stage_id=stage_id, search="Card 15")) == 1
-    assert await get(stage_id=w.stages[-1]["id"]) == []
-    assert await get(stage_id=999999) == []
-    for params in ({"limit": 0}, {"limit": 201}, {"offset": -1}):
+    columns = (await get())["columns"]
+    assert [column["stage_id"] for column in columns] == [s["id"] for s in w.stages]
+    assert [len(column["items"]) for column in columns] == [10, 10, 10, 3, 0]
+    assert [column["total_count"] for column in columns] == [15, 15, 15, 3, 0]
+    assert {row["team_id"] for c in columns for row in c["items"]} == {w.ids.team}
+    for column in columns[:3]:
+        stage_id = column["stage_id"]
+        page = (await get(stage_id=stage_id, limit=4, cursor=column["next_cursor"]))["columns"][0]
+        assert [row["title"] for row in page["items"]] == ["Card 11", "Card 12", "Card 13", "Card 14"]
+        assert page["total_count"] == 15
+        last = (await get(stage_id=stage_id, cursor=page["next_cursor"]))["columns"][0]
+        assert [row["title"] for row in last["items"]] == ["Card 15"]
+        assert last["next_cursor"] is None
+        assert {row["stage"]["id"] for row in page["items"]} == {stage_id}
+    assert (await get(stage_id=stage_id, search="Card 15"))["columns"][0]["total_count"] == 1
+    assert (await get(stage_id=w.stages[-1]["id"]))["columns"][0] == dict(
+        stage_id=w.stages[-1]["id"], items=[], total_count=0, next_cursor=None)
+    assert (await w.client.get(url, headers=w.manager, params={"stage_id": 999999})).status_code == 404
+    for params in ({"limit": 0}, {"limit": 201}, {"cursor": "bad"}):
         assert (await w.client.get(url, headers=w.manager, params=params)).status_code == 422
     assert (await w.client.get(url, headers=w.outsider)).status_code in (403, 404)
 

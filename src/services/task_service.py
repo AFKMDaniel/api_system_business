@@ -1,6 +1,7 @@
 from datetime import UTC, datetime
 from hashlib import sha256
 
+from src.database.config import settings
 from src.database.team_config import WORKFLOW_NOTES, RETURN_REASON_REQUIRED, DEFAULT_FLAGS
 from src.exceptions import exceptions as c_exp
 from src.logger.logger import logger
@@ -8,6 +9,7 @@ from src.models.model_tasks import Task, TeamTaskStage
 from src.repositories.activity_repository import ActivityRepository
 from src.scheme.schemas_task import (
     TaskCreateSchema,
+    TaskPlacement,
     UpdateTaskCommentSchema,
     UpdateTaskExecutorSchema,
     UpdateTaskSchema,
@@ -20,6 +22,7 @@ from src.scheme.schemas_team import (
     TeamRole,
 )
 from src.utils.utils import make_date_range, normalize_date_range
+from src.utils.task_cursor import encode_cursor, decode_cursor
 
 
 class TaskService:
@@ -101,67 +104,68 @@ class TaskService:
         ]
         self.repo.append_notes(task.id, self.ctx.current_user.id, entries)
 
-    async def get_tasks_or_task_by_id(self):
-        """
-        Retrieve tasks for a team with optional filters.
-
-        Supports:
-            - filtering by executor
-            - filtering only current user tasks
-            - filtering by date range
-
-        Returns:
-            Task | list[Task]
-        """
-
-        user_id = self.ctx.current_user.id
-        team_id = self.ctx.scope.team_id
-        task_id = self.ctx.scope.task_id
-        only_my_tasks = self.ctx.filters.only_my
-        executor_user_id = self.ctx.filters.executor_user_id
-        start_date = self.ctx.filters.start_date
-        end_date = self.ctx.filters.end_date
-        page = self.ctx.pagination
-
-        logger.debug(
-            f"Fetching tasks: user_id={user_id}, team_id={team_id}, "
-            f"task_id={task_id}"
-        )
+    async def get_task_by_id(self):
         await self.ctx.require_admin_or_team_role_or_executor(
             team_role={TeamRole.manager, TeamRole.employee}
         )
+        return await self.task_stmt(self.ctx.scope.task_id, self.ctx.scope.team_id)
 
-        if task_id is not None:
-            task = await self.task_stmt(task_id=task_id, team_id=team_id)
-
-            return task
-
-        if start_date is not None or end_date is not None:
-            start_date, end_date = await normalize_date_range(start_date, end_date)
-            start_date, end_date = await make_date_range(start_date, end_date)
-
-        if only_my_tasks and executor_user_id is not None:
-            raise c_exp.ConflictingFiltersError()
-
-        if only_my_tasks:
-            executor_user_id = user_id
-
-        if executor_user_id is not None:
-            await self.validate_user_in_team(
-                user_id=executor_user_id,
-                team_id=team_id
-            )
-
-        tasks = await self.repo.get(
-            team_id=team_id,
-            executor_user_id=executor_user_id,
-            stage_id=self.ctx.scope.stage_id,
-            start_dt=start_date, end_dt=end_date,
-            limit=page.limit,
-            offset=page.offset,
-            search=page.search,
+    async def get_task_board(self, cursor: str | None):
+        team_id = self.ctx.scope.team_id
+        stage_id = self.ctx.scope.stage_id
+        filters = self.ctx.filters
+        page = self.ctx.pagination
+        await self.repo.lock_team(team_id, read=True)
+        await self.ctx.require_admin_or_team_role_or_executor(
+            team_role={TeamRole.manager, TeamRole.employee},
         )
-        return tasks
+        if cursor is not None and stage_id is None:
+            raise c_exp.InvalidTaskCursorError("A cursor requires stage_id")
+        if filters.only_my and filters.executor_user_id is not None:
+            raise c_exp.ConflictingFiltersError()
+        executor_id = self.ctx.current_user.id if filters.only_my else filters.executor_user_id
+        if executor_id is not None:
+            await self.validate_user_in_team(executor_id, team_id)
+        start_dt = end_dt = None
+        if filters.start_date is not None or filters.end_date is not None:
+            start, end = await normalize_date_range(filters.start_date, filters.end_date)
+            start_dt, end_dt = await make_date_range(start, end)
+
+        if stage_id is None:
+            stages = (await self.repo.get_stages_for_task(team_id)).scalars().all()
+            first_pages = await self.repo.first_pages(
+                team_id, [stage.id for stage in stages], executor_user_id=executor_id,
+                start_dt=start_dt, end_dt=end_dt, search=page.search, limit=page.limit,
+            )
+        else:
+            stage = (await self.repo.get_stage_id_for_task(team_id, stage_id)).scalars().first()
+            if stage is None:
+                raise c_exp.StageNotFoundError()
+            stages = [stage]
+
+        columns = []
+        for stage in stages:
+            scope = {"team_id": team_id, "stage_id": stage.id,
+                     "filters": filters.model_dump(mode="json"),
+                     "executor_id": executor_id, "search": page.search}
+            boundary = None
+            if cursor is not None:
+                boundary = decode_cursor(cursor, scope, stage.rank_version, secret=settings.jwt.secret_key)
+            if stage_id is None:
+                items, total = first_pages[stage.id]
+                has_more = total > len(items)
+            else:
+                items, total, has_more = await self.repo.column_page(
+                    team_id, stage.id, executor_user_id=executor_id, start_dt=start_dt,
+                    end_dt=end_dt, search=page.search, limit=page.limit, boundary=boundary,
+                )
+            next_cursor = None
+            if has_more:
+                last = items[-1]
+                next_cursor = encode_cursor(scope, stage.rank_version, last.relative_position, last.id,
+                                            secret=settings.jwt.secret_key)
+            columns.append(dict(stage_id=stage.id, items=items, total_count=total, next_cursor=next_cursor))
+        return {"columns": columns}
 
     async def get_task_stage_transactions(self) -> list[dict]:
         """Return durable stage-change history from PostgreSQL."""
@@ -267,6 +271,9 @@ class TaskService:
         new_task = Task(
             team_id=team_id,
             stage_id=open_stages[0].id,
+            relative_position=await self.repo.allocate_position(
+                team_id, open_stages[0].id, TaskPlacement(position="start"),
+            ),
             change_stage_at=datetime.now(UTC),
             executor_user_id=data.executor_user_id,
             title=data.title,
@@ -440,6 +447,10 @@ class TaskService:
 
         returning = new_stage.position < old_stage.position and not leaving_end
 
+        # Resolve against the entire destination under the same team lock as
+        # the transition, before mutating the task or flushing workflow notes.
+        rank = await self.repo.allocate_position(team_id, new_stage.id, data, task.id)
+
         if entering_end:
 
             if data.grade is None:
@@ -486,6 +497,7 @@ class TaskService:
 
         task.change_stage_at = datetime.now(UTC)
         task.stage_id = new_stage.id
+        task.relative_position = rank
         self._audit(task, "task.stage", previous=old_stage.id, current=new_stage.id, grade=task.grade)
 
         logger.debug(
@@ -506,6 +518,21 @@ class TaskService:
             "changed_at": task.change_stage_at.isoformat(),
         }
         return await self.repo.save_stage_change(task, event)
+
+    async def update_task_position(self, data: TaskPlacement):
+        team_id, task_id = self.ctx.scope.team_id, self.ctx.scope.task_id
+        user_id = self.ctx.current_user.id
+        await self.repo.lock_team(team_id)
+        permission = await self.ctx.require_admin_or_team_role_or_executor(check_executor=True)
+        task = await self.task_stmt(task_id, team_id)
+        stage = self._current_stage(task)
+        if not (permission.is_admin or permission.is_manager) and (
+            stage.stage_type == StageType.END or task.executor_user_id != user_id
+            or not await self.repo.validate_team(user_id, team_id)
+        ):
+            raise c_exp.PermissionDeniedError()
+        rank = await self.repo.allocate_position(team_id, stage.id, data, task.id)
+        return await self.repo.save_position(task, rank)
 
     async def update_task_executor(
             self,

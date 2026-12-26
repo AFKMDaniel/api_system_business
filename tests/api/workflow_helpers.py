@@ -79,7 +79,7 @@ async def workflow(database):
         )
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        base = f"/api/teams/{ids.team}"
+        base = f"/api/v1/teams/{ids.team}"
         admin_headers = headers(ids.admin)
         for name in ("Work", "Review", "Testing"):
             ok(

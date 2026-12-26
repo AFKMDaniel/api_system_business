@@ -1,7 +1,7 @@
-from typing import Annotated, List
+from typing import Annotated
 
 
-from fastapi import APIRouter, Depends, Response, UploadFile
+from fastapi import APIRouter, Depends, Query, Response, UploadFile
 
 from src.repositories.task_repository import TaskRepository
 from src.services.task_service import TaskService
@@ -11,6 +11,8 @@ from src.scheme.schemas_task import (
     OutAVGGradeTaskSchema,
     TaskCreateSchema,
     TaskSchema,
+    TaskBoardSchema,
+    TaskPlacement,
     UpdateTaskSchema,
     UpdateTaskCommentSchema,
     UpdateTaskStageSchema, UpdateTaskExecutorSchema,
@@ -21,24 +23,27 @@ from src.core.context.base_context import (
     BaseContext,
     build_context_with_filters,
     TaskFilter,
+    build_task_pagination,
     DateFilter,
     build_service)
 
 route_task = APIRouter(prefix="/teams/{team_id}/tasks", tags=["Tasks"])
 
 
-@route_task.get("", status_code=200, response_model=List[TaskSchema])
+@route_task.get("", status_code=200, response_model=TaskBoardSchema,
+                responses={409: {"description": "Column ranks were rebalanced; request the first page again"}})
 async def get_all_task(
         ctx: Annotated[
                 BaseContext[TaskFilter],
-                Depends(build_context_with_filters(TaskFilter))
+                Depends(build_context_with_filters(TaskFilter, pagination_dependency=build_task_pagination))
             ],
+        cursor: Annotated[str | None, Query(min_length=1, max_length=4096)] = None,
 ):
     serv_fact = build_service(repository_cls=TaskRepository,
                               service_cls=TaskService,
                               session=ctx.session,
                               ctx=ctx)
-    return await serv_fact.get_tasks_or_task_by_id()
+    return await serv_fact.get_task_board(cursor)
 
 
 @route_task.get("/avg_grade", status_code=200, response_model=OutAVGGradeTaskSchema)
@@ -147,7 +152,7 @@ async def get_task_by_id(
                               service_cls=TaskService,
                               session=ctx.session,
                               ctx=ctx)
-    return await serv_fact.get_tasks_or_task_by_id()
+    return await serv_fact.get_task_by_id()
 
 
 @route_task.post("/create-task", status_code=201, response_model=TaskSchema)
@@ -192,6 +197,17 @@ async def update_task_latest_comment(
                               session=ctx.session,
                               ctx=ctx)
     return await serv_fact.update_task_comment(data=data)
+
+
+@route_task.patch(
+    "/update-task/{task_id}/position", status_code=200, response_model=TaskSchema
+)
+async def update_task_position(
+        ctx: Annotated[BaseContext, Depends(build_context_with_filters())],
+        data: TaskPlacement,
+):
+    service = build_service(TaskRepository, TaskService, ctx.session, ctx)
+    return await service.update_task_position(data)
 
 
 @route_task.patch(

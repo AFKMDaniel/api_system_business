@@ -1,8 +1,8 @@
 from datetime import datetime
 from enum import Enum
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, StringConstraints
-from typing import Annotated
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
+from typing import Annotated, Literal
 
 from src.scheme.schemas_task_stage import StageSchemaRead
 
@@ -54,6 +54,7 @@ class TaskSchema(BaseModel):
     title: str
 
     stage: StageSchemaRead
+    relative_position: str
     change_stage_at: datetime
 
     deadline: datetime | None = None
@@ -62,6 +63,22 @@ class TaskSchema(BaseModel):
     close_date: datetime | None = None
 
     model_config = ConfigDict(from_attributes=True)
+
+    @field_validator("relative_position", mode="before")
+    @classmethod
+    def serialize_rank(cls, value):
+        return str(value) if isinstance(value, int) else value
+
+
+class TaskColumnSchema(BaseModel):
+    stage_id: int
+    items: list[TaskSchema]
+    total_count: int
+    next_cursor: str | None
+
+
+class TaskBoardSchema(BaseModel):
+    columns: list[TaskColumnSchema]
 
 
 class TaskCreateSchema(BaseModel):
@@ -84,12 +101,37 @@ class UpdateTaskCommentSchema(BaseModel):
     latest_comment: TaskCommentText
 
 
-class UpdateTaskStageSchema(BaseModel):
+class TaskPlacement(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    before_task_id: Annotated[int, Field(strict=True, gt=0, le=2147483647)] | None = None
+    after_task_id: Annotated[int, Field(strict=True, gt=0, le=2147483647)] | None = None
+    position: Literal["start", "end"] | None = None
+
+    def placement_count(self) -> int:
+        return sum(value is not None for value in (self.before_task_id, self.after_task_id, self.position))
+
+    @model_validator(mode="after")
+    def validate_placement(self):
+        if self.placement_count() != 1:
+            raise ValueError("Exactly one placement is required")
+        return self
+
+
+class UpdateTaskStageSchema(TaskPlacement):
     stage_id: int
     return_reason: ReturnReason | None = None
     latest_comment: TaskCommentText | None = None
 
     grade: GradeTask | None = None
+
+    @model_validator(mode="after")
+    def validate_placement(self):
+        # Older status actions do not specify a placement; insert at start.
+        explicit = self.model_fields_set & {"before_task_id", "after_task_id", "position"}
+        if explicit and self.placement_count() != 1:
+            raise ValueError("Exactly one placement is required when specifying a placement")
+        return self
 
 
 class UpdateTaskExecutorSchema(BaseModel):

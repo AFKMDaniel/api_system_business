@@ -108,9 +108,10 @@ async def test_concurrent_create_search_and_audit(workflow):
     assert conflict.status_code == 409
     await new_task(w)
     listing = w.base + "/tasks"
-    result = ok(await w.client.get(listing, headers=w.employee, params={"q": "%", "limit": 1}))
+    columns = ok(await w.client.get(listing, headers=w.employee, params={"search": "%", "limit": 1}))["columns"]
+    result = [row for column in columns for row in column["items"]]
     assert [row["id"] for row in result] == [task_id]
-    assert ok(await w.client.get(listing, headers=w.employee, params={"offset": 2})) == []
+    assert columns[0]["next_cursor"] is None
     assert (await w.client.get(listing, headers=w.employee, params={"limit": 201})).status_code == 422
     changed = ok(
         await w.client.patch(

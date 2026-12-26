@@ -5,6 +5,7 @@ from src.main import app
 from src.scheme.schemas_task import (
     CommentCreateSchema,
     CommentSchema,
+    TaskPlacement,
     UpdateTaskCommentSchema,
     UpdateTaskExecutorSchema,
     UpdateTaskStageSchema,
@@ -47,10 +48,21 @@ def test_openapi_contract():
     assert "get" in paths["/api/v1/teams/{team_id}/tasks/{task_id}/return-reasons"]
     task_params = paths["/api/v1/teams/{team_id}/tasks"]["get"]["parameters"]
     assert "stage_order" not in {param["name"] for param in task_params}
+    assert {"stage_id", "limit", "cursor", "executor_user_id", "only_my", "start_date", "end_date"} <= {p["name"] for p in task_params}
+    assert next(p for p in task_params if p["name"] == "limit")["schema"]["default"] == 10
+    assert "patch" in paths["/api/v1/teams/{team_id}/tasks/update-task/{task_id}/position"]
     assert "slot" not in WorkflowNoteRead.model_fields
     task_properties = app.openapi()["components"]["schemas"]["TaskSchema"]["properties"]
     assert "change_stage_at" in task_properties
+    assert task_properties["relative_position"]["type"] == "string"
     assert {"comments_enabled", "return_reason", "latest_comment"}.isdisjoint(task_properties)
+
+
+@pytest.mark.parametrize("data", [{}, {"position": "end", "before_task_id": 1},
+                                  {"after_task_id": True}, {"before_task_id": 0}, {"position": "middle"}])
+def test_invalid_task_placement(data):
+    with pytest.raises(ValidationError):
+        TaskPlacement(**data)
 
 
 def test_strict_config_flag():

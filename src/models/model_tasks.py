@@ -2,6 +2,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, List
 
 from sqlalchemy import (
+    BigInteger,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -72,6 +73,7 @@ class Task(Base):
         nullable=False,
         index=True,
     )
+    relative_position: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default=text("0"))
 
     executor: Mapped["User | None"] = relationship(
         "User",
@@ -130,6 +132,14 @@ class Task(Base):
 
     __table_args__ = (
         Index(
+            "ix_tasks_stage_rank", "team_id", "stage_id", "relative_position", "id",
+            postgresql_where=text("deleted_at IS NULL"),
+        ),
+        Index(
+            "ix_tasks_stage_executor_rank", "team_id", "stage_id", "executor_user_id", "relative_position", "id",
+            postgresql_where=text("deleted_at IS NULL"),
+        ),
+        Index(
             "ix_tasks_board", "team_id", "stage_id", "change_stage_at", "id",
             postgresql_where=text("deleted_at IS NULL"),
         ),
@@ -171,6 +181,7 @@ class TeamTaskStage(Base):
         nullable=False,
     )
     position: Mapped[int] = mapped_column(nullable=False)
+    rank_version: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default=text("0"))
     created_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),

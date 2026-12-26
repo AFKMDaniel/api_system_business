@@ -365,7 +365,8 @@ class StageManagementService:
             for start in range(len(stages) - 1):
                 if (start, start + 1) not in pairs:
                     raise c_exp.TaskStatusError(
-                        f"Missing primary transition {start} -> {start + 1}"
+                        f"Missing primary transition {stages[start].id} -> {stages[start + 1].id} "
+                        f"(positions {start} -> {start + 1})"
                     )
         result = await self.repo.get_transitions(team_id, normalized)
         await RedisStageService(self.ctx.redis).invalidate_team_transitions(team_id)

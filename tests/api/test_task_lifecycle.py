@@ -34,12 +34,12 @@ async def test_timestamp_only_stage_changes_and_sort(workflow):
     assert current["change_stage_at"] == moved["change_stage_at"]
     assert current["stage"]["id"] == w.stages[1]["id"]
     result = ok(await w.client.get(f"{w.base}/tasks", headers=w.employee))
-    assert [task["id"] for task in result] == [first_id, second["id"]]
+    assert [task["id"] for column in result["columns"] for task in column["items"]] == [second["id"], first_id]
     # The deprecated direction parameter is no longer used.
     result = ok(
         await w.client.get(f"{w.base}/tasks", headers=w.employee, params={"stage_order": "asc"})
     )
-    assert [task["id"] for task in result] == [first_id, second["id"]]
+    assert [task["id"] for column in result["columns"] for task in column["items"]] == [second["id"], first_id]
     async with w.sessions() as session:
         count = await session.scalar(select(func.count()).select_from(TaskStageEvent))
         assert count == 1
@@ -88,11 +88,11 @@ async def test_member_and_user_delete_guards_for_active_and_closed_tasks(workflo
     task = await new_task(w)
     path = f"{w.base}/members/{w.ids.employee}"
     assert (await w.client.delete(path, headers=w.admin)).status_code == 422
-    assert (await w.client.delete("/api/users/me", headers=w.employee)).status_code == 422
+    assert (await w.client.delete("/api/v1/users/me", headers=w.employee)).status_code == 422
     ok(await stage(w, task["id"], w.stages[-1]["id"], headers_=w.manager, grade=5))
     # Closed tasks still retain their previous executor even though active executor is NULL.
     assert (await w.client.delete(path, headers=w.admin)).status_code == 422
-    assert (await w.client.delete("/api/users/me", headers=w.employee)).status_code == 422
+    assert (await w.client.delete("/api/v1/users/me", headers=w.employee)).status_code == 422
 
 
 async def test_task_list_skips_notes_and_config(workflow, database):
@@ -108,7 +108,7 @@ async def test_task_list_skips_notes_and_config(workflow, database):
 
     event.listen(engine.sync_engine, "before_cursor_execute", count_select)
     try:
-        assert len(ok(await w.client.get(f"{w.base}/tasks", headers=w.employee))) == 1
+        assert sum(len(c["items"]) for c in ok(await w.client.get(f"{w.base}/tasks", headers=w.employee))["columns"]) == 1
         assert all(
             "task_workflow_notes" not in sql and "team_configs" not in sql for sql in statements
         )
@@ -116,7 +116,7 @@ async def test_task_list_skips_notes_and_config(workflow, database):
         for i in range(8):
             await new_task(w, comment=f"note {i}")
         statements.clear()
-        assert len(ok(await w.client.get(f"{w.base}/tasks", headers=w.employee))) == 9
+        assert sum(len(c["items"]) for c in ok(await w.client.get(f"{w.base}/tasks", headers=w.employee))["columns"]) == 9
         assert len(statements) == single
     finally:
         event.remove(engine.sync_engine, "before_cursor_execute", count_select)
@@ -154,7 +154,7 @@ async def test_profile_keeps_team_and_role_after_auth_query_optimization(workflo
         employee.email = "profile@example.com"
         await session.commit()
 
-    profile = ok(await w.client.get("/api/users/me", headers=w.employee))
+    profile = ok(await w.client.get("/api/v1/users/me", headers=w.employee))
     assert profile["id"] == w.ids.employee
     assert profile["roles"] == [{"name": "user"}]
     assert profile["teams"] == [

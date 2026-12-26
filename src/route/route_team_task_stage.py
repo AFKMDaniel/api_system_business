@@ -19,6 +19,7 @@ from src.scheme.schemas_task_stage import (
 from src.core.context.base_context import (
     BaseContext,
     build_context_with_filters,
+    build_stage_pagination,
     build_service)
 
 route_stage = APIRouter(prefix="/teams/{team_id}/stage", tags=["Stage"])
@@ -26,7 +27,7 @@ route_stage = APIRouter(prefix="/teams/{team_id}/stage", tags=["Stage"])
 
 @route_stage.get("", status_code=200, response_model=StageSchema)
 async def get_all_stage(
-        ctx: Annotated[BaseContext, Depends(build_context_with_filters())],
+        ctx: Annotated[BaseContext, Depends(build_context_with_filters(pagination_dependency=build_stage_pagination))],
         stage_type: StageType | None = None,
 ):
     serv_fact = build_service(repository_cls=StageRepository,
@@ -46,7 +47,7 @@ async def get_board_config(
 
 @route_stage.get("/transitions", response_model=TransitionsConfigRead)
 async def get_stage_transitions(
-        ctx: Annotated[BaseContext, Depends(build_context_with_filters())],
+        ctx: Annotated[BaseContext, Depends(build_context_with_filters(pagination_dependency=build_stage_pagination))],
         from_stage_id: int | None = None,
         to_stage_id: int | None = None,
 ):
